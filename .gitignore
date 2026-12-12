@@ -55,3 +55,8 @@ open-source/
 *.sw?
 .vercel
 .wrangler-pages-build-local/
+
+vault-backup*.json
+.playwright-cli/
+playwright-report/
+test-results/

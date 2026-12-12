@@ -1,20 +1,30 @@
-import { buildCipherCreatePayload, buildPasskeyMergePayload } from './merge-payload.js';
+import { planMerge, selectFields, changedUrls, runChunks, executeMerges, resumeMerges, checkBatchSnapshot } from './operations.js';
 import { encryptCredentials, decryptCredentials } from './credential-file.js';
-import { BitwardenClient, normalizeServerUrl } from './bitwarden-api.js';
+import { BitwardenClient, normalizeServerUrl, normalizeCipher } from './bitwarden-api.js';
 import { makeMasterKey, stretchKey, decryptSymmetricKey, decryptToString, encryptString } from './crypto.js';
-import { analyzeCiphers, buildMergeOperations } from './dedup-engine.js';
+import { analyzeCiphers } from './dedup-engine.js';
 import { searchAndFilter, QUICK_FILTERS, getFilterCounts } from './search-engine.js';
 import { analyzeHealth } from './health-engine.js';
 import { generateDemoData } from './demo-data.js';
 import { t, getLocale, setLocale, initLocale } from './i18n.js';
-import { getTheme, setTheme, toggleTheme, initTheme } from './theme.js';
+import { getTheme, toggleTheme, initTheme } from './theme.js';
 import { saveAs } from 'file-saver';
+import { decryptItem, decryptItems, canEdit, demoItem, prepareWrite, draftFromItem, verifyWrite } from './vault-items.js';
+import { generatePassword, totp, site, origins, matches, healthIndex } from './vault-tools.js';
+import { createActivityLog, idleTimeout, sealSession, unlockSession, verifyMasterPassword } from './vault-session.js';
+import { encryptBackup, readBackup } from './backup.js';
 import './style.css';
+
+const L = (zh, en) => getLocale() === 'zh' ? zh : en;
+let dirty = false, saving = false, loginInProgress = false;
+let authentication, activity;
+let syncQueue = Promise.resolve();
+let stopClock = () => {};
+
 
 // --- State ---
 let client = null;
 let symmetricKey = null;
-let vaultData = null;
 let allDecryptedCiphers = [];
 let allDecryptedTrash = [];
 let analysisResult = null;
@@ -25,6 +35,8 @@ let currentAuthMode = 'apikey';
 let currentView = 'overview';
 let selectedFolderId = null; // for folder view filtering
 let activeFilters = new Set();
+let compact = false, icons = false;
+let issuesByItem = new Map(), baselineIssues = new Set();
 let searchQuery = '';
 let sortId = 'name-asc';
 let selectedItems = new Set();
@@ -63,13 +75,12 @@ function renderCurrentView() {
   switchView(currentView);
 }
 
-function getSelectedServerUrl(selectId = 'server-url', inputId = 'selfhost-url', options = {}) {
+function getSelectedServerUrl(selectId = 'server-url', inputId = 'selfhost-url') {
   const choice = $(`#${selectId}`)?.value || '';
   if (choice !== SELF_HOST_OPTION_VALUE) return choice;
 
   const raw = $(`#${inputId}`)?.value.trim() || '';
   if (!raw) {
-    if (options.allowBlank) return '';
     throw new Error(t('status.server.url.required'));
   }
 
@@ -131,95 +142,116 @@ function setupServerSelector(selectId = 'server-url', inputId = 'selfhost-url') 
 // ========================
 const SESSION_KEY = 'bw_session';
 
-function _u8ToB64(u8) {
-  return btoa(String.fromCharCode(...u8));
-}
-function _b64ToU8(b64) {
-  const bin = atob(b64);
-  return new Uint8Array([...bin].map(c => c.charCodeAt(0)));
-}
-
-function saveSession(serverUrl, accessToken, symKey) {
-  try {
-    const payload = {
-      serverUrl,
-      accessToken,
-      encKey: _u8ToB64(symKey.encKey),
-      macKey: _u8ToB64(symKey.macKey),
-      savedAt: Date.now(),
-    };
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload));
-  } catch (e) {
-    console.warn('[Session] Failed to save:', e);
-  }
-}
-
-function loadSession() {
-  try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
-    const data = JSON.parse(raw);
-    // Session older than 1 hour? → still valid, Bitwarden tokens last longer
-    // We'll let the API call fail naturally if expired
-    return {
-      serverUrl: data.serverUrl || '',
-      accessToken: data.accessToken,
-      encKey: _b64ToU8(data.encKey),
-      macKey: _b64ToU8(data.macKey),
-    };
-  } catch {
-    return null;
-  }
-}
-
 function clearSession() {
-  sessionStorage.removeItem(SESSION_KEY);
+  try { sessionStorage.removeItem(SESSION_KEY); } catch { /* private browsing */ }
 }
 
-async function tryRestoreSession() {
-  const saved = loadSession();
-  if (!saved) return false;
+let dialogNumber = 0;
+function promptDialog(title, html, submit = t('modal.confirm'), setup, safe = false) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal-card tool-dialog';
+    const id = 'dialog-' + (++dialogNumber);
+    dialog.setAttribute('aria-labelledby', id);
+    dialog.innerHTML = `<form method="dialog" autocomplete="off"><h1 id="${id}">${escHtml(title)}</h1>
+      ${html}<div class="modal-actions"><button class="btn-outline" type="button" data-cancel ${safe ? 'autofocus' : ''}>${t('modal.cancel')}</button>
+      <button class="btn-primary" value="ok">${escHtml(submit)}</button></div></form>`;
+    document.body.append(dialog);
+    const form = dialog.querySelector('form');
+    dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(dialog.returnValue === 'ok' ? new FormData(form) : null);
+    };
+    setup?.(form, dialog);
+    dialog.showModal();
+  });
+}
 
+async function askPassword(title) {
+  const result = await promptDialog(title, `<input type="password" name="secret" aria-label="${escAttr(title)}" required autofocus autocomplete="current-password">`);
+  return result?.get('secret');
+}
+
+async function requireAccess(items, force = false) {
+  if (isDemoMode || (!force && !items.some(i => i.decrypted.reprompt === 1 || i.raw.Reprompt === 1))) return true;
+  const password = await askPassword(L('验证主密码','Verify master password'));
+  if (!password || !authentication) return false;
   try {
-    // Restore client with saved access token
-    client = new BitwardenClient(saved.serverUrl);
-    client.accessToken = saved.accessToken;
+    if (await verifyMasterPassword(password, authentication, symmetricKey)) return true;
+  } catch { /* no key details */ }
+  showToast(L('主密码错误','Incorrect master password'), 'error');
+  return false;
+}
 
-    // Restore symmetric key
-    symmetricKey = { encKey: saved.encKey, macKey: saved.macKey };
+async function saveSession(stretched) {
+  try {
+    sessionStorage.setItem(SESSION_KEY, await sealSession(authentication, client, stretched));
+  } catch { clearSession(); }
+}
 
-    // Try syncing — if token expired, this will throw
-    setLoginState('loading', t('status.restoring'));
-    vaultData = await client.sync();
+function offerUnlock() {
+  let saved;
+  try { saved = JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch { clearSession(); }
+  if (!saved?.encrypted) return clearSession();
+  const button = document.createElement('button');
+  button.className = 'btn-primary';
+  button.type = 'button';
+  button.textContent = L('解锁密码库','Unlock vault');
+  $('#login-form').before(button);
+  button.onclick = async () => {
+    if (loginInProgress) return;
+    const password = await askPassword(button.textContent);
+    if (!password) return;
+    loginInProgress = true;
+    try {
+      const session = await unlockSession(saved, password);
+      client = new BitwardenClient(session.serverUrl);
+      client.accessToken = session.accessToken;
+      symmetricKey = session.symmetricKey;
+      authentication = session.authentication;
+      setLoginState('loading', t('status.sync'));
+      await loadVault();
+      enterDashboard();
+    } catch (error) {
+      if (error.message === 'expired') { clearSession(); button.remove(); }
+      client = symmetricKey = authentication = null;
+      setLoginState('error', L('解锁失败，请检查主密码或重新登录','Unlock failed. Check your password or sign in again.'));
+    } finally { loginInProgress = false; }
+  };
+}
 
-    setLoginState('loading', t('status.decrypt.analyze'));
-    allDecryptedCiphers = await decryptAllCiphers(vaultData);
-    allDecryptedTrash = await decryptAllCiphers({ Ciphers: vaultData.Trash || [] });
-    analysisResult = analyzeCiphers(allDecryptedCiphers);
-    healthResult = analyzeHealth(allDecryptedCiphers);
+function endSession(lock = false) {
+  dirty = false;
+  if (!lock || isDemoMode) clearSession();
+  activity = symmetricKey = authentication = client = analysisResult = healthResult = null;
+  allDecryptedCiphers = [];
+  allDecryptedTrash = [];
+  stopClock();
+  document.body.replaceChildren();
+  history.replaceState(null, '', location.pathname + location.search);
+  location.reload();
+}
 
-    folderMap = {};
-    if (vaultData.Folders) {
-      for (const f of vaultData.Folders) {
-        try {
-          folderMap[f.Id] = await decryptToString(f.Name, symmetricKey) || t('item.unnamed.folder');
-        } catch {
-          folderMap[f.Id] = t('item.decrypt.fail');
-        }
-      }
+function startIdleLock() {
+  if (isDemoMode) return;
+  let last = Date.now();
+  let warned = false;
+  function check(event) {
+    const elapsed = Date.now() - last;
+    if (elapsed >= idleTimeout) return endSession(true);
+    if (dirty && !warned && elapsed >= idleTimeout - 30_000) {
+      warned = true;
+      showToast(L('即将自动锁定，请保存草稿','Locking soon. Save your draft.'),'warning');
     }
-
-    enterDashboard();
-    showToast(t('toast.session.restored'), 'success');
-    return true;
-  } catch (err) {
-    console.warn('[Session] Restore failed, clearing:', err.message);
-    clearSession();
-    client = null;
-    symmetricKey = null;
-    setLoginState('idle', '');
-    return false;
+    if (elapsed < 10000) warned = false;
+    if (event?.isTrusted && event.type !== 'visibilitychange') last = Date.now();
   }
+  for (const event of ['pointerdown', 'keydown', 'wheel', 'visibilitychange']) {
+    document.addEventListener(event, check, { passive: true, capture: true });
+  }
+  setInterval(check, 5000);
+  window.addEventListener('pageshow', e => { if (e.persisted) endSession(true); });
 }
 
 // --- Init ---
@@ -232,7 +264,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupAuthModeTabs();
   setupServerSelector();
   setupLoginForm();
+  setupProfiles();
+  const small = window.matchMedia('(max-width: 580px)');
+  const searchLabel = () => {
+    const label = L('搜索','Search');
+    $('#global-search').placeholder = small.matches ? label : t('search.placeholder');
+    $('#global-search').setAttribute('aria-label', label);
+  };
+  searchLabel();
+  small.addEventListener('change', searchLabel);
+  window.addEventListener('localeChanged', searchLabel);
   setupCredFileImport();
+  $('#inspect-backup').onclick = inspectBackup;
   setupKeyboardShortcuts();
 
   // Network awareness
@@ -242,7 +285,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('online', () => {
     if (!isDemoMode) {
       showToast(t('toast.network.back'), 'success');
-      if (client && symmetricKey) resyncVault();
+      if (client && symmetricKey && !loginInProgress && !saving && !isMergeLocked && !$('dialog[open]')) resyncVault();
     }
   });
 
@@ -278,15 +321,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         banner.innerHTML = `${t('demo.banner')}<br><small>${t('demo.banner.sub')}</small>`;
       }
     }
-    // Refresh the current view
-    if ($('#dashboard-view').style.display !== 'none') {
+    if ($('#dashboard-view').style.display === 'block') {
+      analysisResult = analyzeCiphers(allDecryptedCiphers);
+      healthResult = analyzeHealth(allDecryptedCiphers);
+      issuesByItem = healthIndex(healthResult);
       updateSidebarBadges();
       renderFolderList();
       switchView(currentView);
     }
   });
 
-  // Try to restore previous session (avoid re-login)
+  // A reload always requires the master password, including when a session exists.
   if (['#demo', '#demo-logins', '#demo-detail', '#demo-edit', '#demo-duplicates', '#demo-health', '#demo-trash', '#demo-dead-urls'].includes(location.hash)) {
     enterDemoMode();
     if (location.hash !== '#demo') switchView(({ '#demo-duplicates': 'duplicates', '#demo-health': 'health', '#demo-trash': 'trash', '#demo-dead-urls': 'dead-urls' })[location.hash] || 'type-login');
@@ -294,7 +339,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (sample && location.hash === '#demo-detail') openDetailDrawer(sample);
     if (sample && location.hash === '#demo-edit') openEditDrawer(sample);
   }
-  else await tryRestoreSession();
+  else offerUnlock();
+  window.addEventListener('beforeunload', event => {
+    if (dirty) { event.preventDefault(); event.returnValue = ''; }
+  });
 });
 
 function updateControlButtons() {
@@ -320,6 +368,7 @@ function updateControlButtons() {
 function setupAuthModeTabs() {
   $$('.auth-tab').forEach(tab => {
     tab.addEventListener('click', () => {
+      if (loginInProgress) return;
       currentAuthMode = tab.dataset.mode;
       $$('.auth-tab').forEach(t => t.classList.remove('active'));
       tab.classList.add('active');
@@ -336,10 +385,8 @@ function setupAuthModeTabs() {
 function setupLoginForm() {
   $('#login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (currentAuthMode === 'apikey') {
-      await handleApiKeyLogin();
-    }
-    // credfile mode is handled by its own event listener
+    if (currentAuthMode === 'apikey') await handleApiKeyLogin();
+    else $('#cred-file-input').click();
   });
 }
 
@@ -362,13 +409,21 @@ async function handleApiKeyLogin() {
     return;
   }
 
+  if (loginInProgress) return;
+  loginInProgress = true;
+  await signIn({ clientId, clientSecret, email, password, serverUrl });
+}
+
+// File credentials stay in memory and never populate the API login form.
+async function signIn({ clientId, clientSecret, email, password, serverUrl }) {
   setLoginState('loading', t('status.connecting'));
 
   try {
+    if (!crypto.subtle || !crypto.randomUUID) throw new Error(L('需要 HTTPS 或 localhost','Use HTTPS or localhost'));
     client = new BitwardenClient(serverUrl);
 
     setLoginState('loading', t('status.apikey.login'));
-    const loginResult = await client.loginWithApiKey(clientId, clientSecret);
+    const loginResult = await client.loginWithApiKey(clientId, clientSecret, email);
 
     const kdfConfig = loginResult.kdfConfig;
     setLoginState('loading', `${t('status.kdf')} (${kdfConfig.kdfIterations} ${t('status.kdf.rounds')})...`);
@@ -376,35 +431,21 @@ async function handleApiKeyLogin() {
     const stretched = await stretchKey(masterKey);
 
     setLoginState('loading', t('status.decrypt.key'));
-    symmetricKey = await decryptSymmetricKey(loginResult.encryptedKey, stretched);
-
-    setLoginState('loading', t('status.sync'));
-    vaultData = await client.sync();
-
-    setLoginState('loading', t('status.decrypt.analyze'));
-    allDecryptedCiphers = await decryptAllCiphers(vaultData);
-    analysisResult = analyzeCiphers(allDecryptedCiphers);
-    healthResult = analyzeHealth(allDecryptedCiphers);
-
-    folderMap = {};
-    if (vaultData.Folders) {
-      for (const f of vaultData.Folders) {
-        try {
-          folderMap[f.Id] = await decryptToString(f.Name, symmetricKey) || t('item.unnamed.folder');
-        } catch {
-          folderMap[f.Id] = t('item.decrypt.fail');
-        }
-      }
+    try {
+      symmetricKey = await decryptSymmetricKey(loginResult.encryptedKey, stretched);
+    } catch {
+      throw new Error(L('无法解锁，请检查邮箱、主密码和服务器地址。','Could not unlock. Check your email, master password and server URL.'));
     }
 
-    // Save session for persistence
-    saveSession(serverUrl, client.accessToken, symmetricKey);
-
+    setLoginState('loading', t('status.sync'));
+    await loadVault();
+    authentication = { email, kdfConfig, encryptedKey: loginResult.encryptedKey };
+    await saveSession(stretched);
     enterDashboard();
   } catch (err) {
-    console.error('API Key login error:', err);
+    symmetricKey = client = authentication = null;
     setLoginState('error', err.message || t('status.login.fail'));
-  }
+  } finally { loginInProgress = false; }
 }
 
 function setLoginState(state, message) {
@@ -437,6 +478,15 @@ function enterDashboard() {
   $('#login-view').style.display = 'none';
   dashEl.style.display = 'block';
 
+  issuesByItem = healthIndex(healthResult);
+  baselineIssues = issueKeys();
+  if (!isDemoMode) {
+    try {
+      createActivityLog(symmetricKey, client.serverUrl, localStorage)
+        .then(log => { if (client) activity = log; }).catch(() => {});
+    } catch { /* local storage is optional */ }
+  }
+  setupTools();
   setupSidebarNav();
   setupSearch();
   setupFilterTags();
@@ -445,6 +495,13 @@ function enterDashboard() {
   setupFolderManagement();
   setupSyncButton();
   setupLogout();
+  startIdleLock();
+  setLoginState('idle','');
+  $('#login-form').reset();
+  for (const id of ['client-secret','client-id','api-email','api-password','cred-import-password']) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  }
 
   // Demo mode banner
   if (isDemoMode) {
@@ -466,13 +523,12 @@ function enterDashboard() {
  * Enter demo mode — generate fake data, skip all API calls
  */
 function enterDemoMode() {
+  if (loginInProgress) return;
   isDemoMode = true;
   const demo = generateDemoData(getLocale());
 
   // Build demo client stub (all methods are no-ops that return instantly)
   client = {
-    sync: async () => ({ Ciphers: demo.ciphers.map(c => c.raw), Trash: demo.trash.map(c => c.raw), Folders: demo.folders.map(f => ({ Id: f.id, Name: f.name })) }),
-    updateCipher: async () => {},
     softDeleteBulk: async () => {},
     permanentDeleteBulk: async () => {},
     restoreBulk: async () => {},
@@ -480,12 +536,6 @@ function enterDemoMode() {
     createFolder: async (name) => ({ Id: 'folder-' + Date.now(), Name: name }),
     updateFolder: async () => {},
     deleteFolder: async () => {},
-    createCipher: async (data) => ({ ...data, Id: 'cipher-' + Date.now() }),
-    importCiphers: async () => {},
-    getCipher: async (id) => {
-      const item = allDecryptedCiphers.find(c => c.id === id);
-      return item?.raw || {};
-    },
   };
 
   // Set data directly (plaintext, no decryption needed)
@@ -572,6 +622,12 @@ function switchView(view) {
     $('#library-menu').setAttribute('aria-expanded', 'false');
     $('#library-menu').focus();
   }
+  if (currentView !== view) {
+    $('#main-content').scrollTop = 0;
+    const previous = $('#view-' + currentView);
+    previous.onclick = previous.onchange = null;
+    previous.replaceChildren();
+  }
   currentView = view;
 
   listScroll?.abort();
@@ -583,7 +639,7 @@ function switchView(view) {
   // Also highlight folder item if folder view
   $$('.folder-item').forEach(f => f.classList.remove('active'));
   if (view === 'folder' && selectedFolderId) {
-    $(`.folder-item[data-folder-id="${selectedFolderId}"]`)?.classList.add('active');
+    $(`.folder-item[data-folder-id="${CSS.escape(selectedFolderId)}"]`)?.classList.add('active');
   }
 
   // Hide all views, show target
@@ -605,6 +661,7 @@ function switchView(view) {
   }
 
   switch (view) {
+    case 'search': renderInventory('search', allDecryptedCiphers, L('搜索结果','Search results')); break;
     case 'overview': renderOverview(); break;
     case 'favorites': renderFavoritesView(); break;
     case 'duplicates': renderDuplicatesView(); break;
@@ -628,6 +685,9 @@ function setupSearch() {
     clearTimeout(timeout);
     timeout = setTimeout(() => {
       searchQuery = input.value;
+      $('#main-content').scrollTop = 0;
+      if (currentView === 'overview' && searchQuery.trim()) return switchView('search');
+      if (currentView === 'search' && !searchQuery.trim()) return switchView('overview');
       // Re-render whichever view is active
       renderCurrentView();
     }, 200);
@@ -666,27 +726,7 @@ function getFirstLetter(name) {
  * Check if a cipher matches the current search query
  */
 function matchesSearch(item) {
-  if (!searchQuery.trim()) return true;
-  const q = searchQuery.toLowerCase().trim();
-  const d = item.decrypted;
-  const name = (d?.name || '').toLowerCase();
-  const username = (d?.username || '').toLowerCase();
-  const uris = (d?.uris || []).join(' ').toLowerCase();
-  const notes = (d?.notes || '').toLowerCase();
-  // Card fields
-  const cardHolder = (d?.card?.cardholderName || '').toLowerCase();
-  const cardNumber = (d?.card?.number || '').toLowerCase();
-  const cardBrand = (d?.card?.brand || '').toLowerCase();
-  // Identity fields
-  const idFields = d?.identity ? [d.identity.firstName, d.identity.lastName, d.identity.email, d.identity.company, d.identity.username, d.identity.phone].filter(Boolean).join(' ').toLowerCase() : '';
-  // SSH fields
-  const sshFields = d?.sshKey ? [d.sshKey.keyFingerprint, d.sshKey.publicKey].filter(Boolean).join(' ').toLowerCase() : '';
-  // Custom fields
-  const customFields = (d?.fields || []).map(f => `${f.name || ''} ${f.value || ''}`).join(' ').toLowerCase();
-
-  return name.includes(q) || username.includes(q) || uris.includes(q) || notes.includes(q) ||
-    cardHolder.includes(q) || cardNumber.includes(q) || cardBrand.includes(q) ||
-    idFields.includes(q) || sshFields.includes(q) || customFields.includes(q);
+  return matches(item, searchQuery, folderMap, issuesByItem, activity?.data);
 }
 
 function setupKeyboardShortcuts() {
@@ -700,10 +740,6 @@ function setupKeyboardShortcuts() {
         e.preventDefault();
         search.focus();
       }
-    }
-    // Escape to close drawer/modal
-    if (e.key === 'Escape' && !$('#confirm-modal').open) {
-      closeDetailDrawer();
     }
   });
 }
@@ -766,40 +802,12 @@ function setupBatchOps() {
 
   $('#batch-delete-btn').addEventListener('click', () => {
     if (selectedItems.size === 0) return;
+    const ids = [...selectedItems];
     showConfirm(
       t('batch.delete.title'),
-      `${t('modal.confirm')} ${selectedItems.size} ${t('batch.delete.msg')}`,
+      t('batch.delete.msg', ids.length),
       async () => {
-        const ids = Array.from(selectedItems);
-        const deleteSet = new Set(ids);
-        const count = ids.length;
-
-        // ── Phase 1: 乐观热更新 ── 立即从 UI 移除 ──
-        moveItemsToTrash(deleteSet);
-        analysisResult = analyzeCiphers(allDecryptedCiphers);
-        healthResult = analyzeHealth(allDecryptedCiphers);
-        selectedItems.clear();
-        updateBatchBar();
-        updateSidebarBadges();
-        // Force immediate re-render of current view
-        switchView(currentView);
-        showToast(`${count} ${t('dup.items')} ${t('detail.delete.trash')}`, 'success');
-
-        // ── Phase 2: 后台服务端删除 ──
-        try {
-          for (let i = 0; i < ids.length; i += 100) {
-            await client.softDeleteBulk(ids.slice(i, i + 100));
-          }
-        } catch (err) {
-          console.error('[Delete] Server-side softDeleteBulk failed:', err);
-          showToast(t('server.delete.fail.rollback', err.message), 'error');
-          // Rollback: re-sync from server to restore real state
-          await resyncVault();
-          return;
-        }
-
-        // ── Phase 3: 后台静默 resync 保持一致性 ──
-        resyncVault();
+        await runBatch('trash', ids);
       }
     );
   });
@@ -812,6 +820,7 @@ function setupBatchOps() {
 }
 
 function updateSelectAll(container) {
+  if (container?.classList.contains('inventory')) return;
   const toggle = container?.querySelector('input[id$="-select-all-cb"]');
   if (!toggle) return;
   const boxes = container.querySelectorAll('.item-cb, .item-select-cb');
@@ -823,7 +832,9 @@ function updateSelectAll(container) {
 function updateBatchBar() {
   updateSelectAll($('.content-view.active'));
   const bar = $('#batch-bar');
+  $('#main-content').classList.toggle('has-selection', selectedItems.size > 0);
   if (selectedItems.size > 0) {
+    $('#batch-urls').hidden = !allDecryptedCiphers.some(item => item.type === 1 && selectedItems.has(item.id) && canEdit(item));
     bar.style.display = 'flex';
     $('#batch-count').textContent = `${selectedItems.size} ${t('batch.selected')}`;
   } else {
@@ -841,7 +852,7 @@ function setupFolderManagement() {
   // Folder modal events
   $('#folder-modal-cancel').addEventListener('click', closeFolderModal);
   $('#move-folder-cancel').addEventListener('click', () => {
-    $('#move-folder-modal').style.display = 'none';
+    $('#move-folder-modal').close();
   });
 }
 
@@ -865,12 +876,12 @@ function renderFolderList() {
   }
 
   container.innerHTML = folderList.map(f => `
-    <div class="folder-item ${selectedFolderId === f.id && currentView === 'folder' ? 'active' : ''}" data-folder-id="${f.id}">
+    <div class="folder-item ${selectedFolderId === f.id && currentView === 'folder' ? 'active' : ''}" data-folder-id="${escAttr(f.id)}">
       <button type="button" class="entry-name folder-name">${escHtml(f.name)}</button>
       <span class="folder-count">${folderCounts[f.id] || 0}</span>
       <div class="folder-actions">
-        <button class="folder-action-btn rename" data-folder-id="${f.id}" title="${t('folder.rename')}">${t('folder.rename')}</button>
-        <button class="folder-action-btn delete" data-folder-id="${f.id}" title="${t('folder.delete')}">${t('folder.delete')}</button>
+        <button class="folder-action-btn rename" data-folder-id="${escAttr(f.id)}" title="${t('folder.rename')}">${t('folder.rename')}</button>
+        <button class="folder-action-btn delete" data-folder-id="${escAttr(f.id)}" title="${t('folder.delete')}">${t('folder.delete')}</button>
       </div>
     </div>
   `).join('');
@@ -879,6 +890,10 @@ function renderFolderList() {
   container.querySelectorAll('.folder-item').forEach(el => {
     el.addEventListener('click', (e) => {
       if (e.target.closest('.folder-action-btn')) return;
+      if (selectedFolderId !== el.dataset.folderId) {
+        activeFilters.clear();
+        $('#main-content').scrollTop = 0;
+      }
       selectedFolderId = el.dataset.folderId;
       switchView('folder');
     });
@@ -903,21 +918,18 @@ function renderFolderList() {
         t('folder.delete.title'),
         `${t('folder.delete.msg1')}${folderName}${t('folder.delete.msg2')}${count}${t('folder.delete.msg3')}`,
         async () => {
-          // ── Phase 1: 乐观热更新 ──
-          delete folderMap[folderId];
-          if (selectedFolderId === folderId) {
-            selectedFolderId = null;
-            switchView('type-login');
-          }
-          updateSidebarBadges();
-          renderFolderList();
-          showToast(`${folderName} ${t('folder.deleted.ok')}`, 'success');
-
-          // ── Phase 2: 后台服务端删除 ──
           try {
             await client.deleteFolder(folderId);
+            if (isDemoMode) {
+              delete folderMap[folderId];
+              for (const item of allDecryptedCiphers) if (item.raw.FolderId === folderId) item.raw.FolderId = null;
+            }
+            if (selectedFolderId === folderId) {
+              selectedFolderId = null;
+              switchView('type-login');
+            }
+            showToast(`${folderName} ${t('folder.deleted.ok')}`, 'success');
           } catch (err) {
-            console.error('[Folder] Server deleteFolder failed:', err);
             showToast(t('server.folder.delete.fail.rollback', err.message), 'error');
             await resyncVault();
             return;
@@ -943,8 +955,8 @@ function showFolderNameModal(mode, folderId = null) {
     input.value = folderMap[folderId] || '';
   }
 
-  modal.style.display = 'flex';
-  setTimeout(() => input.focus(), 50);
+  modal.showModal();
+  input.focus();
 
   const handleConfirm = async () => {
     const name = input.value.trim();
@@ -955,35 +967,17 @@ function showFolderNameModal(mode, folderId = null) {
 
     try {
       const encName = isDemoMode ? name : await encryptString(name, symmetricKey);
-
-      // ── Phase 1: 乐观热更新 ──
-      closeFolderModal();
       if (mode === 'create') {
+        const result = await client.createFolder(encName);
+        if (isDemoMode) folderMap[result.Id] = name;
         showToast(`${name} ${t('folder.created.ok')}`, 'success');
       } else {
+        await client.updateFolder(folderId, encName);
         if (isDemoMode) folderMap[folderId] = name;
         showToast(`${t('folder.renamed.ok')} ${name}`, 'success');
       }
-
-      // ── Phase 2: 后台服务端操作 ──
-      try {
-        if (mode === 'create') {
-          const result = await client.createFolder(encName);
-          if (isDemoMode) folderMap[result.Id] = name;
-        } else {
-          await client.updateFolder(folderId, encName);
-        }
-      } catch (err) {
-        console.error('[Folder] Server operation failed:', err);
-        showToast(t('server.folder.op.fail.rollback', err.message), 'error');
-        await resyncVault();
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = t('modal.confirm');
-        return;
-      }
-
-      // ── Phase 3: 后台 resync ──
-      resyncVault();
+      closeFolderModal();
+      await resyncVault();
     } catch (err) {
       showToast(`${t('toast.op.fail')}: ${err.message}`, 'error');
     } finally {
@@ -997,11 +991,12 @@ function showFolderNameModal(mode, folderId = null) {
 }
 
 function closeFolderModal() {
-  $('#folder-modal').style.display = 'none';
+  $('#folder-modal').close();
 }
 
 function showMoveFolderModal(ids = Array.from(selectedItems)) {
   const modal = $('#move-folder-modal');
+  $('#move-title').textContent = t('move.title');
   const list = $('#move-folder-list');
 
   list.innerHTML = `
@@ -1009,13 +1004,13 @@ function showMoveFolderModal(ids = Array.from(selectedItems)) {
       <span>${t('folder.none')}</span>
     </button>
     ${folderList.map(f => `
-      <button class="move-folder-option" data-folder-id="${f.id}">
+      <button class="move-folder-option" data-folder-id="${escAttr(f.id)}">
         <span>${escHtml(f.name)}</span>
       </button>
     `).join('')}
   `;
 
-  modal.style.display = 'flex';
+  modal.showModal();
 
   list.querySelectorAll('.move-folder-option').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -1023,34 +1018,8 @@ function showMoveFolderModal(ids = Array.from(selectedItems)) {
       const realFolderId = targetFolderId === '__none__' ? null : targetFolderId;
       const folderName = realFolderId ? folderMap[realFolderId] : t('item.no.folder');
 
-      modal.style.display = 'none';
-      try {
-        const idsSet = new Set(ids);
-
-        // Optimistic UI update — instantly update folder in memory
-        allDecryptedCiphers.forEach(c => {
-          if (idsSet.has(c.id)) {
-            if (c.raw) c.raw.FolderId = realFolderId;
-          }
-        });
-        analysisResult = analyzeCiphers(allDecryptedCiphers);
-        healthResult = analyzeHealth(allDecryptedCiphers);
-        selectedItems.clear();
-        updateBatchBar();
-        updateSidebarBadges();
-        renderFolderList();
-        switchView(currentView);
-
-        showToast(`${ids.length} ${t('dup.items')} ${t('folder.move.ok')} ${folderName}`, 'success');
-
-        // Server-side move (background)
-        await client.bulkMoveCiphersToFolder(ids, realFolderId);
-        // Background resync
-        resyncVault();
-      } catch (err) {
-        showToast(`${t('toast.op.fail')}: ${err.message}`, 'error');
-        resyncVault();
-      }
+      modal.close();
+      await runBatch('move', ids, { folderId: realFolderId, folderName });
     });
   });
 }
@@ -1059,90 +1028,33 @@ function showMoveFolderModal(ids = Array.from(selectedItems)) {
 // FOLDER VIEW
 // ========================
 function renderFolderView() {
-  const container = $('#view-folder');
   if (!selectedFolderId) {
-    container.innerHTML = `<div class="empty-state">${t('folder.select')}</div>`;
+    $('#view-folder').textContent = t('folder.select');
     return;
   }
-
-  const folderName = folderMap[selectedFolderId] || t('folder.unknown');
-  const folderItems = allDecryptedCiphers.filter(c => c.raw?.FolderId === selectedFolderId);
-  renderFilterTags(folderItems);
-  const items = searchAndFilter(folderItems, { query: searchQuery, activeFilters, sortId });
-
-  container.innerHTML = `
-    <header class="entry-heading"><h1>${escHtml(folderName)} <small>${items.length}</small></h1></header>
-    <div class="section-header">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.82rem;color:var(--text-secondary)">
-        <input type="checkbox" id="folder-select-all-cb" class="item-checkbox" ${items.length ? '' : 'disabled'} /> ${t('item.selectall')}
-      </label>
-    </div>
-    ${items.map(c => `
-      <div class="vault-item ${selectedItems.has(c.id) ? 'selected' : ''}" data-id="${c.id}">
-        <input type="checkbox" class="item-checkbox item-select-cb" aria-label="${escAttr(c.decrypted?.name || t('item.untitled'))}" data-id="${c.id}" ${selectedItems.has(c.id) ? 'checked' : ''}/>
-        <div class="item-info">
-          <button type="button" class="entry-name item-name">${escHtml(c.decrypted?.name || t('item.untitled'))}</button>
-          <div class="item-meta">
-            ${c.decrypted?.username ? `<span>${escHtml(c.decrypted.username)}</span>` : ''}
-            ${(c.decrypted?.uris?.filter(Boolean) || []).length > 0 ? `<span>${linkUri(c.decrypted.uris[0])}</span>` : ''}
-          </div>
-        </div>
-        <div class="item-tags">
-          ${(c.raw?.Login?.Fido2Credentials?.length || 0) > 0 ? '<span class="mini-tag passkey">Passkey</span>' : ''}
-          ${c.decrypted?.totp ? '<span class="mini-tag totp">TOTP</span>' : ''}
-        </div>
-      </div>
-    `).join('') || `<div class="empty-state">${t('folder.view.empty')}</div>`}
-  `;
-
-  // Event delegation for clicks
-  container.onclick = (e) => {
-    const item = e.target.closest('.vault-item');
-    if (!item || e.target.closest('a')) return;
-
-    if (e.target.classList.contains('item-select-cb')) {
-      const id = e.target.dataset.id;
-      if (e.target.checked) {
-        selectedItems.add(id);
-        item.classList.add('selected');
-      } else {
-        selectedItems.delete(id);
-        item.classList.remove('selected');
-      }
-      updateBatchBar();
-      return;
-    }
-
-    const cipher = allDecryptedCiphers.find(c => c.id === item.dataset.id);
-    if (cipher) openDetailDrawer(cipher);
-  };
-
-  // Select all for folder view
-  $('#folder-select-all-cb')?.addEventListener('change', (e) => {
-    const checked = e.target.checked;
-    items.forEach(c => {
-      if (checked) selectedItems.add(c.id);
-      else selectedItems.delete(c.id);
-    });
-    updateBatchBar();
-    renderFolderView();
-  });
-  updateSelectAll(container);
+  const items = allDecryptedCiphers.filter(c => c.raw.FolderId === selectedFolderId);
+  renderFilterTags(items);
+  renderInventory('folder', searchAndFilter(items, { activeFilters, sortId }), folderMap[selectedFolderId] || t('folder.unknown'));
 }
 
-// ========================
-// DETAIL DRAWER
-// ========================
 function setupDetailDrawer() {
   $('#detail-close-btn').addEventListener('click', closeDetailDrawer);
+  const dialog = $('#detail-overlay');
+  dialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeDetailDrawer();
+  });
   $('#detail-overlay').addEventListener('click', (e) => {
     if (e.target === $('#detail-overlay')) closeDetailDrawer();
   });
 }
 
-function openDetailDrawer(cipher) {
+async function openDetailDrawer(cipher) {
+  if (dirty || (cipher.decrypted.reprompt === 1 && !await requireAccess([cipher]))) return;
+  stopClock();
   const overlay = $('#detail-overlay');
-  overlay.style.display = 'block';
+  if (!overlay.open) overlay.showModal();
+  $('#detail-body').scrollTop = 0;
 
   $('#detail-title').textContent = cipher.decrypted?.name || t('item.untitled');
 
@@ -1186,6 +1098,9 @@ function openDetailDrawer(cipher) {
     }
 
     if (d.totp) {
+      html += `<div class="detail-field"><div class="detail-label">TOTP</div>
+        <div class="detail-value"><strong id="otp-code"></strong><span id="otp-time"></span>
+        <button class="copy-btn" id="otp-copy" disabled>${t('drawer.copy')}</button></div></div>`;
       html += `<div class="detail-field">
         <div class="detail-label">${t('detail.totp.key')}</div>
         <div class="detail-value">
@@ -1299,7 +1214,9 @@ function openDetailDrawer(cipher) {
           </div></div>`;
       } else if (f.type === 2) { // boolean
         html += detailField(f.name || t('detail.field.noname'), f.value === 'true' ? t('detail.field.yes') : t('detail.field.no'), false);
-      } else { // text or linked
+      } else if (f.type === 3) {
+        html += detailField(f.name || t('detail.field.noname'), `${t('edit.field.linked')} #${f.linkedId ?? '—'}`, false);
+      } else {
         html += detailField(f.name || t('detail.field.noname'), f.value || '', true);
       }
     });
@@ -1347,7 +1264,7 @@ function openDetailDrawer(cipher) {
 
   // ── Edit + Delete Buttons ──
   if (currentView !== 'trash') html += `<div class="detail-actions">
-    <button class="detail-edit-btn" id="detail-edit-btn">${t('detail.btn.edit')}</button>
+    <button class="detail-edit-btn" id="detail-edit-btn" ${canEdit(cipher) ? '' : 'disabled'}>${t('detail.btn.edit')}</button>
     <button class="detail-delete-btn" id="detail-delete-btn">${t('detail.btn.delete')}</button>
   </div>`;
 
@@ -1361,6 +1278,7 @@ function openDetailDrawer(cipher) {
   }
 
   body.innerHTML = html;
+  if ($('#otp-code')) startOtp(d.totp, cipher.id);
   body.querySelectorAll('[data-drawer-action]').forEach(btn => {
     const { kind, value } = actions[Number(btn.dataset.drawerAction)];
     btn.onclick = async () => {
@@ -1372,6 +1290,7 @@ function openDetailDrawer(cipher) {
       } else {
         try {
           await navigator.clipboard.writeText(value);
+          if (cipher.type === 1 && !cipher.raw.DeletedDate) recordUse(cipher.id);
           btn.textContent = t('drawer.copied');
           setTimeout(() => { btn.textContent = t('drawer.copy'); }, 1500);
         } catch { showToast(t('drawer.copy.fail'), 'error'); }
@@ -1402,16 +1321,16 @@ function showDecryptLog(cipher) {
   const log = cipher.decrypted?.decryptLog || [];
   const errors = cipher.decrypted?.decryptErrors || [];
 
-  let html = `<div class="decrypt-log-overlay" id="decrypt-log-overlay">
+  const html = `<dialog class="decrypt-log-overlay" id="decrypt-log-overlay" aria-labelledby="decrypt-title">
     <div class="decrypt-log-modal">
       <div class="decrypt-log-header">
-        <span>${t('log.title')} · ${escHtml(cipher.decrypted?.name || t('item.untitled'))}</span>
-        <button class="decrypt-log-close" id="decrypt-log-close">✕</button>
+        <span id="decrypt-title">${t('log.title')} · ${escHtml(cipher.decrypted?.name || t('item.untitled'))}</span>
+        <button class="decrypt-log-close" id="decrypt-log-close" aria-label="Close" autofocus>✕</button>
       </div>
       <div class="decrypt-log-summary">
-        <span>ID: <code>${cipher.id}</code></span>
+        <span>ID: <code>${escHtml(cipher.id)}</code></span>
         <span>${t('log.status')}: ${errors.length > 0 ? `<span style="color:#f87171">${errors.length} ${t('log.fields.failed')}</span>` : `<span style="color:#4ade80">${t('log.all.ok')}</span>`}</span>
-        ${errors.length > 0 ? `<span>${t('log.failed.fields')}: <code>${errors.join(', ')}</code></span>` : ''}
+        ${errors.length > 0 ? `<span>${t('log.failed.fields')}: <code>${escHtml(errors.join(', '))}</code></span>` : ''}
       </div>
       <div class="decrypt-log-body">
         <table class="decrypt-log-table">
@@ -1427,145 +1346,72 @@ function showDecryptLog(cipher) {
         ${log.length === 0 ? `<div style="padding:16px;text-align:center;color:var(--text-secondary)">${t('log.empty')}</div>` : ''}
       </div>
     </div>
-  </div>`;
+  </dialog>`;
 
   document.body.insertAdjacentHTML('beforeend', html);
 
   const overlay = $('#decrypt-log-overlay');
+  overlay.onclose = () => overlay.remove();
+  overlay.showModal();
   overlay.addEventListener('click', (e) => {
-    if (e.target === overlay) overlay.remove();
+    if (e.target === overlay) overlay.close();
   });
-  $('#decrypt-log-close')?.addEventListener('click', () => overlay.remove());
+  $('#decrypt-log-close')?.addEventListener('click', () => overlay.close());
 }
 
 /**
  * Re-fetch a single cipher from the API and re-decrypt it
  */
 async function refetchSingleCipher(cipher) {
-  if (isDemoMode) {
-    showToast(t('refetch.demo.disabled'), 'warning');
-    return;
-  }
-
-  const btn = $('#detail-refetch-btn');
-  if (btn) { btn.disabled = true; btn.textContent = t('refetch.loading'); }
-
   try {
-    // Fetch fresh cipher data from API
-    const freshRaw = await client.getCipher(cipher.id);
-
-    // Re-decrypt with logging
-    const logEntries = [];
-    const decryptErrors = [];
-    logEntries.push({ field: t('decrypt.refetch.time'), status: 'info', detail: new Date().toLocaleString(getLocale() === 'zh' ? 'zh-CN' : 'en-US') });
-    logEntries.push({ field: 'API Request', status: 'ok', detail: t('decrypt.api.ok', cipher.id.substring(0, 8)) });
-
-    // Check if raw data actually has encrypted fields
-    if (!freshRaw.Name) {
-      logEntries.push({ field: t('decrypt.raw.check'), status: 'fail', detail: t('decrypt.name.empty') });
-    } else {
-      logEntries.push({ field: t('decrypt.raw.check'), status: 'ok', detail: t('decrypt.name.exists', freshRaw.Name.substring(0, 40)) });
-    }
-
-    const rawName = await decryptFieldWithRetry(freshRaw.Name, symmetricKey, 5, logEntries, 'Name');
-    const rawNotes = await decryptFieldWithRetry(freshRaw.Notes, symmetricKey, 5, logEntries, 'Notes');
-    if (fieldFailed(rawName)) decryptErrors.push('name');
-    if (fieldFailed(rawNotes)) decryptErrors.push('notes');
-
-    // Update cipher in place
-    cipher.raw = freshRaw;
-    cipher.decrypted.name = fieldValue(rawName);
-    cipher.decrypted.notes = fieldValue(rawNotes);
-
-    // Login type
-    if (freshRaw.Type === 1 && freshRaw.Login) {
-      const rawUsername = await decryptFieldWithRetry(freshRaw.Login.Username, symmetricKey, 5, logEntries, 'Username');
-      const rawPassword = await decryptFieldWithRetry(freshRaw.Login.Password, symmetricKey, 5, logEntries, 'Password');
-      const rawTotp = await decryptFieldWithRetry(freshRaw.Login.Totp, symmetricKey, 5, logEntries, 'TOTP');
-      if (fieldFailed(rawUsername)) decryptErrors.push('username');
-      if (fieldFailed(rawPassword)) decryptErrors.push('password');
-      if (fieldFailed(rawTotp)) decryptErrors.push('totp');
-      cipher.decrypted.username = fieldValue(rawUsername);
-      cipher.decrypted.password = fieldValue(rawPassword);
-      cipher.decrypted.totp = fieldValue(rawTotp);
-
-      if (freshRaw.Login.Uris) {
-        cipher.decrypted.uris = [];
-        for (let i = 0; i < freshRaw.Login.Uris.length; i++) {
-          const rawUri = await decryptFieldWithRetry(freshRaw.Login.Uris[i].Uri, symmetricKey, 5, logEntries, `URI ${i + 1}`);
-          if (fieldFailed(rawUri)) decryptErrors.push('uri');
-          cipher.decrypted.uris.push(fieldValue(rawUri));
-        }
-      }
-    }
-
-    // Custom fields
-    if (freshRaw.Fields && freshRaw.Fields.length > 0) {
-      cipher.decrypted.fields = [];
-      for (let i = 0; i < freshRaw.Fields.length; i++) {
-        const f = freshRaw.Fields[i];
-        const rawFName = await decryptFieldWithRetry(f.Name || f.name, symmetricKey, 5, logEntries, `Custom field[${i + 1}].label`);
-        const rawFValue = await decryptFieldWithRetry(f.Value || f.value, symmetricKey, 5, logEntries, `Custom field[${i + 1}].value`);
-        if (fieldFailed(rawFName)) decryptErrors.push('field.name');
-        if (fieldFailed(rawFValue)) decryptErrors.push('field.value');
-        const fieldType = f.Type ?? f.type ?? 0;
-        cipher.decrypted.fields.push({ name: fieldValue(rawFName), value: fieldValue(rawFValue), type: fieldType, linkedId: f.LinkedId ?? f.linkedId ?? null });
-      }
-    }
-
-    // Update log and error state
-    cipher.decrypted.decryptLog = logEntries;
-    if (decryptErrors.length > 0) {
-      cipher.decrypted.decryptErrors = decryptErrors;
-      cipher.decrypted.error = `Fields failed: ${decryptErrors.join(', ')}`;
-    } else {
-      delete cipher.decrypted.decryptErrors;
-      delete cipher.decrypted.error;
-    }
-
-    // Re-analyze and refresh UI
-    analysisResult = analyzeCiphers(allDecryptedCiphers);
-    healthResult = analyzeHealth(allDecryptedCiphers);
-    updateSidebarBadges();
-
-    // Re-open the detail drawer with updated data
-    openDetailDrawer(cipher);
-
-    if (decryptErrors.length > 0) {
-      showToast(t('refetch.done.with.fail', decryptErrors.length), 'warning');
-    } else {
-      showToast(t('refetch.done.ok'), 'success');
-      // Refresh corrupted view
-      if (currentView === 'corrupted') renderCorruptedView();
-    }
-  } catch (err) {
-    console.error('[Refetch] Failed:', err);
-    showToast(`${t('refetch.fail')}: ${err.message}`, 'error');
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = t('detail.diag.refetch'); }
-  }
+    if (isDemoMode) return;
+    const entry = normalizeCipher(await client.getCipher(cipher.id));
+    if (entry.Id !== cipher.id || !!entry.DeletedDate !== !!cipher.raw.DeletedDate) throw new Error('Item changed. Sync first.');
+    const fresh = await decryptItem(entry, symmetricKey);
+    if (fresh.decrypted.error) throw new Error(t('item.decrypt.fail'));
+    Object.assign(cipher, fresh);
+    refreshViews();
+    closeDetailDrawer();
+    await openDetailDrawer(fresh);
+    showToast(t('sync.vault.ok'), 'success');
+  } catch (error) { showToast(error.message, 'error'); }
 }
 
 function closeDetailDrawer() {
-  $('#detail-overlay').style.display = 'none';
+  if (saving) return;
+  if (dirty) {
+    const drawer = $('#detail-overlay');
+    drawer.setAttribute('closedby', 'none');
+    $('#confirm-modal').addEventListener('close', () => drawer.removeAttribute('closedby'), { once:true });
+    showConfirm(L('放弃更改？','Discard changes?'), L('未保存的内容将丢失。','Unsaved edits will be lost.'), () => {
+      dirty = false;
+      closeDetailDrawer();
+    });
+    return;
+  }
+  stopClock();
+  $('#detail-overlay').close();
+  $('#detail-body').replaceChildren();
+  $('#detail-title').textContent = '';
 }
 
-// EDIT DRAWER
-// ========================
-function openEditDrawer(cipher) {
+async function openEditDrawer(cipher) {
+  if (!canEdit(cipher) || dirty || (cipher.decrypted.reprompt === 1 && !await requireAccess([cipher]))) return;
+  stopClock();
   const overlay = $('#detail-overlay');
-  overlay.style.display = 'block';
+  if (!overlay.open) overlay.showModal();
+  $('#detail-body').scrollTop = 0;
 
   $('#detail-title').textContent = t('edit.title.prefix') + (cipher.decrypted?.name || t('item.untitled'));
 
   const body = $('#detail-body');
   const d = cipher.decrypted;
-  const uris = d.uris?.filter(Boolean) || [];
+  const uris = d.uris || [];
   const fields = d.fields || [];
 
   // Build folder options
   const folderOptions = Object.entries(folderMap)
-    .map(([id, name]) => `<option value="${id}" ${cipher.raw?.FolderId === id ? 'selected' : ''}>${escHtml(name)}</option>`)
+    .map(([id, name]) => `<option value="${escAttr(id)}" ${cipher.raw?.FolderId === id ? 'selected' : ''}>${escHtml(name)}</option>`)
     .join('');
 
   let html = '<div class="edit-form">';
@@ -1596,11 +1442,11 @@ function openEditDrawer(cipher) {
       </div>
       <div class="edit-field">
         <label for="edit-password">${t('edit.label.pw')}</label>
-        <input type="password" id="edit-password" value="${escAttr(d.password || '')}">
+        <input type="password" id="edit-password" autocomplete="new-password">
       </div>
       <div class="edit-field">
         <label for="edit-totp">${t('detail.totp.key')}</label>
-        <input type="text" id="edit-totp" value="${escAttr(d.totp || '')}" placeholder="otpauth:// or key">
+        <input type="text" id="edit-totp" autocomplete="off" placeholder="otpauth:// or key">
       </div>
     </div>`;
 
@@ -1610,7 +1456,7 @@ function openEditDrawer(cipher) {
       <div id="edit-uris-container">
         ${uris.map((u, i) => `<div class="uri-row" data-idx="${i}">
           <input type="text" class="edit-uri" value="${escAttr(u)}">
-          <button class="uri-remove-btn" type="button" onclick="this.parentElement.remove()">✕</button>
+          <button class="uri-remove-btn" type="button">✕</button>
         </div>`).join('')}
       </div>
       <button class="add-btn" type="button" id="add-uri-btn">${t('edit.add.uri')}</button>
@@ -1644,7 +1490,7 @@ function openEditDrawer(cipher) {
       </div>
       <div class="edit-field">
         <label for="edit-card-code">${t('edit.card.cvv')}</label>
-        <input type="password" id="edit-card-code" value="${escAttr(card.code || '')}">
+        <input type="password" id="edit-card-code" autocomplete="off">
       </div>
       <div class="edit-field">
         <label for="edit-card-brand">${t('edit.card.brand')}</label>
@@ -1720,7 +1566,7 @@ function openEditDrawer(cipher) {
       </div>
       <div class="edit-field">
         <label for="edit-ssh-privateKey">${t('detail.ssh.private')}</label>
-        <textarea id="edit-ssh-privateKey" rows="5" style="font-family:monospace;font-size:0.82rem">${escHtml(ssh.privateKey || '')}</textarea>
+        <textarea id="edit-ssh-privateKey" rows="5" style="font-family:monospace;font-size:0.82rem"></textarea>
       </div>
       <div class="edit-field">
         <label for="edit-ssh-keyFingerprint">${t('detail.ssh.fingerprint')}</label>
@@ -1748,18 +1594,23 @@ function openEditDrawer(cipher) {
 
   // ── Custom Fields (4 types: 0=text, 1=hidden, 2=boolean, 3=linked) ──
   const fieldTypeLabel = { 0: t('edit.field.text'), 1: t('edit.field.hidden'), 2: t('edit.field.boolean'), 3: t('edit.field.linked') };
+  function linkedInput(value) {
+    if (cipher.type === 1) return `<select class="edit-field-value" aria-label="Linked ID">${[...new Set([100,101,value].filter(v=>v!=null))].map(id => `<option value="${Number(id)}" ${id === value ? 'selected' : ''}>${id===100?t('detail.username'):id===101?t('detail.password'):Number(id)}</option>`).join('')}</select>`;
+    return `<input type="number" min="0" step="1" class="edit-field-value" value="${escAttr(String(value ?? ''))}" placeholder="Linked ID" required>`;
+  }
   function buildFieldRow(f = { name: '', value: '', type: 0 }, idx = 0) {
     const typeOptions = [0,1,2,3].map(t =>
       `<option value="${t}" ${f.type === t ? 'selected' : ''}>${fieldTypeLabel[t]}</option>`
     ).join('');
     let valueHtml = '';
-    if (f.type === 2) {
-      // Boolean → checkbox
+    if (f.type === 3) {
+      valueHtml = linkedInput(f.linkedId);
+    } else if (f.type === 2) {
       valueHtml = `<label class="cf-checkbox-wrap"><input type="checkbox" class="edit-field-value" ${f.value === 'true' ? 'checked' : ''} data-field-type="2"><span>${t('edit.field.enabled')}</span></label>`;
     } else {
       const inputType = f.type === 1 ? 'password' : 'text';
       const placeholder = f.type === 3 ? t('edit.field.placeholder.linked') : t('edit.field.placeholder.value');
-      valueHtml = `<input type="${inputType}" class="edit-field-value" value="${escAttr(f.value || '')}" placeholder="${placeholder}" data-field-type="${f.type}">`;
+      valueHtml = `<input type="${inputType}" class="edit-field-value" autocomplete="off" placeholder="${placeholder}" data-field-type="${f.type}">`;
     }
     return `<div class="custom-field-row" data-idx="${idx}">
       <div class="cf-name-type">
@@ -1768,7 +1619,7 @@ function openEditDrawer(cipher) {
       </div>
       <div class="cf-value-action">
         ${valueHtml}
-        <button class="field-remove-btn" type="button" onclick="this.parentElement.parentElement.remove()">✕</button>
+        <button class="field-remove-btn" type="button">✕</button>
       </div>
     </div>`;
   }
@@ -1802,12 +1653,28 @@ function openEditDrawer(cipher) {
   body.innerHTML = html;
 
   // Wire up add buttons
+  function addMatch(row, match) {
+    const select = document.createElement('select');
+    select.className = 'uri-match';
+    select.setAttribute('aria-label', L('匹配方式','Match rule'));
+    select.innerHTML = matchOptions(match);
+    row.querySelector('input').after(select);
+  }
+  body.querySelectorAll('.uri-row').forEach(row => addMatch(row, cipher.raw.Login?.Uris?.[row.dataset.idx]?.Match));
+  if ($('#edit-password')) {
+    const button = document.createElement('button');
+    button.className = 'add-btn';
+    button.textContent = L('生成密码','Generate password');
+    button.onclick = () => passwordGenerator($('#edit-password'));
+    $('#edit-password').after(button);
+  }
   $('#add-uri-btn')?.addEventListener('click', () => {
     const container = $('#edit-uris-container');
     const div = document.createElement('div');
     div.className = 'uri-row';
     div.innerHTML = `<input type="text" class="edit-uri" value="" placeholder="https://">
-      <button class="uri-remove-btn" type="button" onclick="this.parentElement.remove()">✕</button>`;
+      <button class="uri-remove-btn" type="button">✕</button>`;
+    addMatch(div, null);
     container.appendChild(div);
   });
 
@@ -1830,7 +1697,11 @@ function openEditDrawer(cipher) {
       const oldVal = wrap.querySelector('.edit-field-value');
       const removeBtn = wrap.querySelector('.field-remove-btn');
       let newEl;
-      if (fieldType === 2) {
+      if (fieldType === 3) {
+        const temp = document.createElement('div');
+        temp.innerHTML = linkedInput();
+        newEl = temp.firstElementChild;
+      } else if (fieldType === 2) {
         const label = document.createElement('label');
         label.className = 'cf-checkbox-wrap';
         label.innerHTML = `<input type="checkbox" class="edit-field-value" data-field-type="2"><span>${t('edit.field.enabled')}</span>`;
@@ -1839,6 +1710,7 @@ function openEditDrawer(cipher) {
         newEl = document.createElement('input');
         newEl.type = fieldType === 1 ? 'password' : 'text';
         newEl.className = 'edit-field-value';
+        if (['text','password'].includes(oldVal?.type)) initEditorField(newEl, editorValue(oldVal));
         newEl.placeholder = fieldType === 3 ? t('edit.field.placeholder.linked') : t('edit.field.placeholder.value');
         newEl.dataset.fieldType = String(fieldType);
       }
@@ -1851,13 +1723,34 @@ function openEditDrawer(cipher) {
   document.querySelectorAll('.custom-field-row').forEach(wireFieldTypeChange);
 
   // Save
+  for (const [selector, val] of [['#edit-card-brand', d.card?.brand], ['#edit-id-title', d.identity?.title], ['#edit-folder',cipher.raw.FolderId]]) {
+    const el = $(selector);
+    if (el && val && el.value !== val) el.add(new Option(val, val, true, true));
+  }
+  for (const field of ['name','notes','username','password','totp']) {
+    initEditorField($('#edit-' + field), d[field]);
+  }
+  for (const [prefix, section] of [['card',d.card],['id',d.identity],['ssh',d.sshKey]]) {
+    for (const [field, value] of Object.entries(section || {})) {
+      initEditorField(document.getElementById('edit-' + prefix + '-' + field), value);
+    }
+  }
+  body.querySelectorAll('.edit-uri').forEach((input,i) => initEditorField(input, uris[i]));
+  body.querySelectorAll('.custom-field-row').forEach((row,i) => {
+    initEditorField(row.querySelector('.edit-field-name'), fields[i].name);
+    if (fields[i].type < 2) initEditorField(row.querySelector('.edit-field-value'), fields[i].value);
+  });
+  const form = body.querySelector('.edit-form');
+  $('#edit-name').focus({ preventScroll:true });
+  form.oninput = form.onchange = () => { dirty = true; };
+  form.addEventListener('click', e => {
+    if (e.target.closest('#add-uri-btn,#add-field-btn,.uri-remove-btn,.field-remove-btn')) dirty = true;
+    if (e.target.closest('.uri-remove-btn,.field-remove-btn')) e.target.closest('.uri-row,.custom-field-row').remove();
+  }, true);
   $('#edit-save-btn').addEventListener('click', () => saveEditedCipher(cipher));
 
   // Cancel
-  $('#edit-cancel-btn').addEventListener('click', () => {
-    closeDetailDrawer();
-    openDetailDrawer(cipher);
-  });
+  $('#edit-cancel-btn').addEventListener('click', closeDetailDrawer);
 
   // Delete
   $('#edit-delete-btn')?.addEventListener('click', () => deleteCurrentCipher(cipher));
@@ -1867,8 +1760,7 @@ function openEditDrawer(cipher) {
 // CREATE NEW ITEM DRAWER
 // ========================
 function openCreateDrawer(typeId) {
-  // Build a fake cipher shell so we can reuse openEditDrawer's form
-  const fakeCipher = {
+  const newItem = {
     id: null,
     type: typeId,
     raw: { Type: typeId, FolderId: null },
@@ -1885,563 +1777,112 @@ function openCreateDrawer(typeId) {
     },
   };
 
-  // Open the edit drawer with this shell
-  openEditDrawer(fakeCipher);
+  openEditDrawer(newItem);
 
   // Override title
   $('#detail-title').textContent = `${t('edit.create.prefix')}${typeName(typeId)}`;
 
-  // Override save to call createCipher instead of updateCipher
-  const saveBtn = $('#edit-save-btn');
-  // Remove old listener by replacing node
-  const newSaveBtn = saveBtn.cloneNode(true);
-  saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
-  newSaveBtn.addEventListener('click', () => saveNewCipher(fakeCipher, typeId));
-
-  // Hide delete button for create mode
-  const deleteBtn = $('#edit-delete-btn');
-  if (deleteBtn) deleteBtn.style.display = 'none';
+  $('#edit-delete-btn').remove();
 }
 
-async function saveNewCipher(fakeCipher, typeId) {
-  const saveBtn = $('#edit-save-btn');
-  saveBtn.disabled = true;
-  saveBtn.textContent = t('edit.creating');
+function matchOptions(match) {
+  const labels = getLocale() === 'zh' ? ['默认','域名','主机','前缀','完全','正则','永不'] : ['Default','Domain','Host','Starts with','Exact','Regex','Never'];
+  return labels.map((label,i) => `<option value="${i ? i-1 : ''}" ${(match ?? -1) === i-1 ? 'selected' : ''}>${label}</option>`).join('');
+}
 
-  try {
-    const name = $('#edit-name')?.value?.trim() || '';
-    if (!name) {
-      showToast(t('edit.name.required'), 'error');
-      saveBtn.disabled = false;
-      saveBtn.textContent = t('edit.save.short');
-      return;
-    }
+// HTML controls normalize CRLF and single-line inputs remove newlines. A change
+// to a different field must never change the original password or private key.
+const normalizedFields = new WeakMap();
+function initEditorField(input, original) {
+  if (!input || original == null || input.tagName === 'SELECT') return;
+  input.value = original;
+  if (input.value !== original) normalizedFields.set(input, { original, displayed:input.value });
+}
+function editorValue(input) {
+  const saved = normalizedFields.get(input);
+  return saved && saved.displayed === input.value ? saved.original : input.value;
+}
 
-    const folderId = $('#edit-folder')?.value || null;
-    const notes = $('#edit-notes')?.value || '';
-    const reprompt = $('#edit-reprompt')?.checked ? 1 : 0;
-    const favorite = $('#edit-favorite')?.checked || false;
-
-    // Demo mode: create in-memory
-    if (isDemoMode) {
-      const newId = 'demo-' + Date.now();
-      const newCipher = {
-        id: newId, type: typeId,
-        raw: { Id: newId, Type: typeId, FolderId: folderId, Name: name, Notes: notes, Reprompt: reprompt, Fields: null, RevisionDate: new Date().toISOString(), CreationDate: new Date().toISOString() },
-        decrypted: { name, notes, reprompt, favorite, fields: [], creationDate: new Date().toISOString() },
-      };
-
-      if (typeId === 1) {
-        newCipher.decrypted.username = $('#edit-username')?.value || '';
-        newCipher.decrypted.password = $('#edit-password')?.value || '';
-        newCipher.decrypted.totp = $('#edit-totp')?.value || '';
-        const uriInputs = [...document.querySelectorAll('.edit-uri')];
-        newCipher.decrypted.uris = uriInputs.filter(i => i.value.trim()).map(i => i.value.trim());
-        newCipher.raw.Login = { Username: newCipher.decrypted.username, Password: newCipher.decrypted.password, Totp: newCipher.decrypted.totp, Uris: newCipher.decrypted.uris.map(u => ({ Uri: u, Match: null })) };
-      }
-
-      allDecryptedCiphers.push(newCipher);
-      showToast(t('edit.created.ok'), 'success');
-      closeDetailDrawer();
-      switchView(currentView);
-      updateSidebarBadges();
-      return;
-    }
-
-    // Real API mode
-    const payload = {
-      Type: typeId, type: typeId,
-      Name: await encryptString(name, symmetricKey),
-      name: await encryptString(name, symmetricKey),
-      Notes: notes ? await encryptString(notes, symmetricKey) : null,
-      notes: notes ? await encryptString(notes, symmetricKey) : null,
-      FolderId: folderId, folderId,
-      Reprompt: reprompt, reprompt,
-      Favorite: favorite, favorite,
-      OrganizationId: null,
-      Fields: null, fields: null,
-    };
-
-    // Login
-    if (typeId === 1) {
-      const username = $('#edit-username')?.value || '';
-      const password = $('#edit-password')?.value || '';
-      const totp = $('#edit-totp')?.value || '';
-      const uriInputs = [...document.querySelectorAll('.edit-uri')];
-      const uris = [];
-      for (const input of uriInputs) {
-        const val = input.value.trim();
-        if (val) uris.push({ Uri: await encryptString(val, symmetricKey), uri: await encryptString(val, symmetricKey), Match: null, match: null });
-      }
-      payload.Login = payload.login = {
-        Username: await encryptString(username, symmetricKey), username: await encryptString(username, symmetricKey),
-        Password: await encryptString(password, symmetricKey), password: await encryptString(password, symmetricKey),
-        Totp: totp ? await encryptString(totp, symmetricKey) : null, totp: totp ? await encryptString(totp, symmetricKey) : null,
-        Uris: uris, uris,
-      };
-    }
-
-    // Card
-    if (typeId === 3) {
-      const card = {};
-      for (const f of ['cardholderName', 'number', 'expMonth', 'expYear', 'code', 'brand']) {
-        const val = $(`#edit-card-${f}`)?.value || '';
-        const key = f.charAt(0).toUpperCase() + f.slice(1);
-        card[key] = card[f] = val ? await encryptString(val, symmetricKey) : null;
-      }
-      payload.Card = payload.card = card;
-    }
-
-    // Identity
-    if (typeId === 4) {
-      const identity = {};
-      for (const f of ['title','firstName','middleName','lastName','username','company','email','phone','ssn','passportNumber','licenseNumber','address1','address2','address3','city','state','postalCode','country']) {
-        const val = $(`#edit-id-${f}`)?.value || '';
-        const key = f.charAt(0).toUpperCase() + f.slice(1);
-        identity[key] = identity[f] = val ? await encryptString(val, symmetricKey) : null;
-      }
-      payload.Identity = payload.identity = identity;
-    }
-
-    // SecureNote
-    if (typeId === 2) {
-      payload.SecureNote = payload.secureNote = { Type: 0, type: 0 };
-    }
-
-    // SSH Key
-    if (typeId === 5) {
-      const ssh = {};
-      for (const [lower, upper] of Object.entries({ publicKey: 'PublicKey', privateKey: 'PrivateKey', keyFingerprint: 'KeyFingerprint' })) {
-        const val = $(`#edit-ssh-${lower}`)?.value || '';
-        ssh[upper] = ssh[lower] = val ? await encryptString(val, symmetricKey) : null;
-      }
-      payload.SshKey = payload.sshKey = ssh;
-    }
-
-    // Custom fields
-    const fieldRows = [...document.querySelectorAll('.custom-field-row')];
-    if (fieldRows.length > 0) {
-      const encFields = [];
-      for (const row of fieldRows) {
-        const fn = row.querySelector('.edit-field-name')?.value?.trim() || '';
-        const ft = parseInt(row.querySelector('.edit-field-type')?.value ?? '0');
-        const fv = ft === 2 ? (row.querySelector('.edit-field-value')?.checked ? 'true' : 'false') : (row.querySelector('.edit-field-value')?.value || '');
-        encFields.push({
-          Name: await encryptString(fn, symmetricKey), name: await encryptString(fn, symmetricKey),
-          Value: await encryptString(fv, symmetricKey), value: await encryptString(fv, symmetricKey),
-          Type: ft, type: ft,
-        });
-      }
-      payload.Fields = payload.fields = encFields;
-    }
-
-    showToast(t('edit.created.ok'), 'success');
-    closeDetailDrawer();
-
-    await client.createCipher(payload);
-    await resyncVault();
-  } catch (err) {
-    console.error('Create error:', err);
-    showToast(`${t('edit.create.fail')}: ${err.message}`, 'error');
-    saveBtn.disabled = false;
-    saveBtn.textContent = t('edit.save.short');
+function readDraft(cipher) {
+  const data = draftFromItem(cipher);
+  data.name = editorValue($('#edit-name'));
+  if (!data.name.trim()) throw new Error(t('edit.label.name'));
+  data.notes = editorValue($('#edit-notes'));
+  data.folderId = $('#edit-folder').value || null;
+  data.favorite = $('#edit-favorite').checked;
+  data.reprompt = $('#edit-reprompt').checked ? 1 : 0;
+  if (cipher.type === 1) {
+    for (const field of ['username', 'password', 'totp']) data[field] = editorValue($('#edit-' + field));
+    data.uris = [...$$('.uri-row')].map(row => ({
+      uri: editorValue(row.querySelector('.edit-uri')),
+      match: row.querySelector('select').value ? Number(row.querySelector('select').value) : null,
+    })).filter(u => u.uri.trim());
   }
+  for (const [prefix, field] of [['card','card'], ['id','identity'], ['ssh','sshKey']]) {
+    const inputs = $$('[id^="edit-' + prefix + '-"]');
+    if (inputs.length) data[field] = Object.fromEntries([...inputs].map(el => [el.id.slice(prefix.length + 6), editorValue(el)]));
+  }
+  data.fields = [...$$('.custom-field-row')].map(row => {
+    const name = editorValue(row.querySelector('.edit-field-name'));
+    const type = Number(row.querySelector('.edit-field-type').value);
+    const input = row.querySelector('.edit-field-value');
+    if (type === 3 && !input.reportValidity()) throw new Error(t('edit.field.linked'));
+    const value = type === 3 ? null : type === 2 ? String(input.checked) : editorValue(input);
+    return { name, type, value, linkedId: type === 3 ? Number(input.value) : null };
+  });
+  return data;
+}
+
+async function writeItem(item, data, verify = false) {
+  const prepared = await prepareWrite(item, data, symmetricKey, isDemoMode);
+  if (isDemoMode) {
+    const fresh = demoItem(item, prepared);
+    if (item.id) Object.assign(item, fresh);
+    else allDecryptedCiphers.push(fresh);
+    return item.id ? item : fresh;
+  } else if (item.id) {
+    await client.updateCipher(item, prepared.payload);
+    if (verify) {
+      const fresh = await client.getCipher(item.id);
+      if ((fresh.id || fresh.Id) !== item.id || fresh.deletedDate || fresh.DeletedDate) throw new Error('Missing item');
+      verifyWrite(prepared.payload, fresh);
+      return { id:item.id, type:item.type, raw:normalizeCipher(fresh) };
+    }
+  } else await client.createCipher(prepared.payload);
 }
 
 async function saveEditedCipher(cipher) {
-  const saveBtn = $('#edit-save-btn');
-  saveBtn.disabled = true;
-  saveBtn.textContent = t('edit.saving');
-
-  // Demo mode: save plaintext directly to in-memory object
-  if (isDemoMode) {
-    try {
-      cipher.decrypted.name = $('#edit-name')?.value?.trim() || '';
-      cipher.raw.Name = cipher.decrypted.name;
-      cipher.raw.FolderId = $('#edit-folder')?.value || null;
-      cipher.decrypted.notes = $('#edit-notes')?.value || '';
-      cipher.raw.Notes = cipher.decrypted.notes;
-      cipher.raw.Reprompt = $('#edit-reprompt')?.checked ? 1 : 0;
-      cipher.decrypted.favorite = $('#edit-favorite')?.checked || false;
-      cipher.raw.Favorite = cipher.decrypted.favorite;
-
-      if (cipher.type === 1) {
-        cipher.decrypted.username = $('#edit-username')?.value || '';
-        cipher.decrypted.password = $('#edit-password')?.value || '';
-        cipher.decrypted.totp = $('#edit-totp')?.value || '';
-        const login = cipher.raw.Login || cipher.raw.login || {};
-        login.Username = cipher.decrypted.username;
-        login.Password = cipher.decrypted.password;
-        login.Totp = cipher.decrypted.totp || null;
-        const uriInputs = [...document.querySelectorAll('.edit-uri')];
-        login.Uris = uriInputs.filter(i => i.value.trim()).map(i => ({ Uri: i.value.trim(), Match: null }));
-        cipher.decrypted.uri = login.Uris[0]?.Uri || '';
-      }
-
-      // Card (type 3)
-      if (cipher.type === 3) {
-        const card = cipher.decrypted.card || (cipher.decrypted.card = {});
-        const raw = cipher.raw.Card || cipher.raw.card || (cipher.raw.Card = {});
-        const cardFields = ['cardholderName', 'number', 'expMonth', 'expYear', 'code', 'brand'];
-        for (const f of cardFields) {
-          card[f] = $(`#edit-card-${f}`)?.value || '';
-          raw[f.charAt(0).toUpperCase() + f.slice(1)] = card[f];
-        }
-      }
-
-      // Identity (type 4)
-      if (cipher.type === 4) {
-        const identity = cipher.decrypted.identity || (cipher.decrypted.identity = {});
-        const raw = cipher.raw.Identity || cipher.raw.identity || (cipher.raw.Identity = {});
-        const idFields = ['title','firstName','middleName','lastName','username','company','email','phone','ssn','passportNumber','licenseNumber','address1','address2','address3','city','state','postalCode','country'];
-        for (const f of idFields) {
-          identity[f] = $(`#edit-id-${f}`)?.value || '';
-          raw[f.charAt(0).toUpperCase() + f.slice(1)] = identity[f];
-        }
-      }
-
-      // SSH Key (type 5)
-      if (cipher.type === 5) {
-        const ssh = cipher.decrypted.sshKey || (cipher.decrypted.sshKey = {});
-        const raw = cipher.raw.SshKey || cipher.raw.sshKey || (cipher.raw.SshKey = {});
-        ssh.publicKey = $('#edit-ssh-publicKey')?.value || '';
-        ssh.privateKey = $('#edit-ssh-privateKey')?.value || '';
-        ssh.keyFingerprint = $('#edit-ssh-keyFingerprint')?.value || '';
-        raw.PublicKey = ssh.publicKey; raw.PrivateKey = ssh.privateKey; raw.KeyFingerprint = ssh.keyFingerprint;
-      }
-
-      // Custom fields
-      const fieldRows = [...document.querySelectorAll('.custom-field-row')];
-      cipher.decrypted.fields = fieldRows.map(row => {
-        const fn = row.querySelector('.edit-field-name')?.value?.trim() || '';
-        const ft = parseInt(row.querySelector('.edit-field-type')?.value ?? row.querySelector('.edit-field-value')?.dataset?.fieldType ?? '0');
-        const fv = ft === 2 ? (row.querySelector('.edit-field-value')?.checked ? 'true' : 'false') : (row.querySelector('.edit-field-value')?.value || '');
-        return { name: fn, value: fv, type: ft };
-      });
-      cipher.raw.Fields = cipher.decrypted.fields.map(f => ({ Name: f.name, Value: f.value, Type: f.type }));
-
-      showToast(t('edit.saved.ok'), 'success');
-      closeDetailDrawer();
-      await resyncVault();
-    } catch (err) {
-      showToast(`${t('detail.save.fail')}: ${err.message}`, 'error');
-      saveBtn.disabled = false;
-      saveBtn.textContent = t('edit.save.short');
-    }
-    return;
-  }
-
+  if (saving || isMergeLocked) return;
+  saving = true;
+  const button = $('#edit-save-btn');
+  button.disabled = true;
+  button.textContent = t('edit.saving');
   try {
-    // Gather form values
-    const name = $('#edit-name')?.value?.trim() || '';
-    const folderId = $('#edit-folder')?.value || null;
-    const notes = $('#edit-notes')?.value || '';
-    const reprompt = $('#edit-reprompt')?.checked ? 1 : 0;
-
-    // Start from the original API response
-    const updated = JSON.parse(JSON.stringify(cipher.raw._original));
-
-    // Determine the correct encryption key
-    // Items with a per-cipher Key (Passkey items) must be encrypted with their own key
-    let encKey = symmetricKey;
-    const cipherKeyStr = cipher.raw?.Key || cipher.raw?.key || cipher.raw?._original?.Key || cipher.raw?._original?.key;
-    if (cipherKeyStr) {
-      try {
-        encKey = await decryptSymmetricKey(cipherKeyStr, symmetricKey);
-        console.log('[Save] Using per-cipher key for encryption');
-      } catch (err) {
-        console.warn('[Save] Failed to decrypt per-cipher Key, falling back to master key:', err.message);
-      }
-    }
-
-    // Re-encrypt changed fields
-    updated.Name = updated.name = await encryptString(name, encKey);
-    updated.Notes = updated.notes = notes ? await encryptString(notes, encKey) : null;
-    updated.FolderId = updated.folderId = folderId;
-    updated.Reprompt = updated.reprompt = reprompt;
-    updated.Favorite = updated.favorite = $('#edit-favorite')?.checked || false;
-
-    if (cipher.type === 1) {
-      const login = updated.Login || updated.login || {};
-      const username = $('#edit-username')?.value || '';
-      const password = $('#edit-password')?.value || '';
-      const totp = $('#edit-totp')?.value || '';
-
-      login.Username = login.username = await encryptString(username, encKey);
-      login.Password = login.password = await encryptString(password, encKey);
-      login.Totp = login.totp = totp ? await encryptString(totp, encKey) : null;
-
-      // URIs — preserve original encrypted objects (with uriChecksum) for unchanged URIs
-      const uriInputs = [...document.querySelectorAll('.edit-uri')];
-      const originalUris = cipher.raw?._original?.Login?.Uris || cipher.raw?._original?.Login?.uris || cipher.raw?._original?.login?.Uris || cipher.raw?._original?.login?.uris || [];
-      const originalDecryptedUris = cipher.decrypted?.uris || [];
-      const uris = [];
-      for (let i = 0; i < uriInputs.length; i++) {
-        const val = uriInputs[i].value.trim();
-        if (!val) continue;
-        // If this URI index exists in the original and the plaintext hasn't changed, keep the original encrypted object
-        if (i < originalDecryptedUris.length && i < originalUris.length && val === originalDecryptedUris[i]) {
-          // Preserve the full original URI object (including uriChecksum)
-          uris.push(originalUris[i]);
-        } else {
-          // URI was changed or is new — re-encrypt (no checksum, server will compute it)
-          uris.push({
-            Uri: await encryptString(val, encKey),
-            Match: null,
-          });
-        }
-      }
-      login.Uris = login.uris = uris;
-
-      updated.Login = updated.login = login;
-    }
-
-    // Card (type 3)
-    if (cipher.type === 3) {
-      const card = updated.Card || updated.card || {};
-      const cardFields = ['cardholderName', 'number', 'expMonth', 'expYear', 'code', 'brand'];
-      for (const f of cardFields) {
-        const val = $(`#edit-card-${f}`)?.value || '';
-        const key = f.charAt(0).toUpperCase() + f.slice(1);
-        card[key] = card[f] = val ? await encryptString(val, encKey) : null;
-      }
-      updated.Card = updated.card = card;
-    }
-
-    // Identity (type 4)
-    if (cipher.type === 4) {
-      const identity = updated.Identity || updated.identity || {};
-      const idFields = ['title','firstName','middleName','lastName','username','company','email','phone','ssn','passportNumber','licenseNumber','address1','address2','address3','city','state','postalCode','country'];
-      for (const f of idFields) {
-        const val = $(`#edit-id-${f}`)?.value || '';
-        const key = f.charAt(0).toUpperCase() + f.slice(1);
-        identity[key] = identity[f] = val ? await encryptString(val, encKey) : null;
-      }
-      updated.Identity = updated.identity = identity;
-    }
-
-    // SecureNote (type 2)
-    if (cipher.type === 2) {
-      updated.SecureNote = updated.secureNote = { Type: 0, type: 0 };
-    }
-
-    // SSH Key (type 5)
-    if (cipher.type === 5) {
-      const ssh = updated.SshKey || updated.sshKey || {};
-      const sshFields = { publicKey: 'PublicKey', privateKey: 'PrivateKey', keyFingerprint: 'KeyFingerprint' };
-      for (const [lower, upper] of Object.entries(sshFields)) {
-        const val = $(`#edit-ssh-${lower}`)?.value || '';
-        ssh[upper] = ssh[lower] = val ? await encryptString(val, encKey) : null;
-      }
-      updated.SshKey = updated.sshKey = ssh;
-    }
-
-    // Custom fields (4 types: 0=text, 1=hidden, 2=boolean, 3=linked)
-    const fieldRows = [...document.querySelectorAll('.custom-field-row')];
-    if (fieldRows.length > 0) {
-      const encFields = [];
-      for (const row of fieldRows) {
-        const nameInput = row.querySelector('.edit-field-name');
-        const typeSelect = row.querySelector('.edit-field-type');
-        const valueInput = row.querySelector('.edit-field-value');
-        const fieldType = parseInt(typeSelect?.value ?? valueInput?.dataset?.fieldType ?? '0');
-        const fn = nameInput?.value?.trim() || '';
-        let fv;
-        if (fieldType === 2) {
-          // Boolean: checkbox → "true" / "false"
-          fv = valueInput?.checked ? 'true' : 'false';
-        } else {
-          fv = valueInput?.value || '';
-        }
-        encFields.push({
-          Name: await encryptString(fn, encKey),
-          name: await encryptString(fn, encKey),
-          Value: await encryptString(fv, encKey),
-          value: await encryptString(fv, encKey),
-          Type: fieldType,
-          type: fieldType,
-        });
-      }
-      updated.Fields = updated.fields = encFields;
-    } else {
-      updated.Fields = updated.fields = null;
-    }
-
-    // ── Phase 1: 乐观热更新 ── 立即从 dead URL 列表移除并关闭编辑器 ──
-    const editedId = cipher.id;
-    deadUrlItems = deadUrlItems.filter(c => c.id !== editedId);
-    showToast(t('edit.saved.ok'), 'success');
-    closeDetailDrawer();
-    updateSidebarBadges();
-    if (currentView === 'dead-urls') renderDeadUrlsView();
-
-    // ── Phase 2: 后台服务端保存 ──
-    const hasCipherKey = !!(cipher.raw?.Key || cipher.raw?.key || cipher.raw?._original?.Key || cipher.raw?._original?.key);
-
-    if (hasCipherKey) {
-      // ── Passkey item: create-then-delete strategy ──
-      // PUT update fails for per-cipher-key items, so we create a new cipher and delete the old one
-      console.log('[Save] Passkey item detected — using create-then-delete strategy');
-      try {
-        // Build a clean camelCase create payload
-        const createPayload = {
-          type: cipher.type,
-          organizationId: updated.OrganizationId || updated.organizationId || null,
-          folderId: updated.FolderId || updated.folderId || null,
-          name: updated.Name || updated.name,
-          notes: updated.Notes || updated.notes || null,
-          favorite: updated.Favorite ?? updated.favorite ?? false,
-          reprompt: updated.Reprompt ?? updated.reprompt ?? 0,
-          key: cipher.raw?.Key || cipher.raw?.key || cipher.raw?._original?.Key || cipher.raw?._original?.key,
-        };
-
-        // Login
-        const srcLogin = updated.Login || updated.login;
-        if (srcLogin) {
-          const g = (obj, ...keys) => { for (const k of keys) { if (obj && obj[k] != null) return obj[k]; } return null; };
-          const login = {
-            username: g(srcLogin, 'Username', 'username') || null,
-            password: g(srcLogin, 'Password', 'password') || null,
-            passwordRevisionDate: g(srcLogin, 'PasswordRevisionDate', 'passwordRevisionDate') || null,
-            totp: g(srcLogin, 'Totp', 'totp') || null,
-            autofillOnPageLoad: g(srcLogin, 'AutofillOnPageLoad', 'autofillOnPageLoad') || null,
-          };
-
-          // URIs
-          const uris = g(srcLogin, 'Uris', 'uris') || [];
-          login.uris = uris.map(u => {
-            const uriObj = {
-              uri: g(u, 'Uri', 'uri') || null,
-              match: u.Match ?? u.match ?? null,
-            };
-            const checksum = g(u, 'UriChecksum', 'uriChecksum');
-            if (checksum) uriObj.uriChecksum = checksum;
-            return uriObj;
-          });
-
-          // Fido2 credentials — preserve from original
-          const origLogin = cipher.raw?._original?.Login || cipher.raw?._original?.login || {};
-          const fido2 = g(origLogin, 'Fido2Credentials', 'fido2Credentials') || g(srcLogin, 'Fido2Credentials', 'fido2Credentials');
-          if (fido2) {
-            login.fido2Credentials = fido2.map(k => ({
-              credentialId: g(k, 'CredentialId', 'credentialId') || null,
-              keyType: g(k, 'KeyType', 'keyType') || null,
-              keyAlgorithm: g(k, 'KeyAlgorithm', 'keyAlgorithm') || null,
-              keyCurve: g(k, 'KeyCurve', 'keyCurve') || null,
-              keyValue: g(k, 'KeyValue', 'keyValue') || null,
-              rpId: g(k, 'RpId', 'rpId') || null,
-              rpName: g(k, 'RpName', 'rpName') || null,
-              counter: g(k, 'Counter', 'counter') || null,
-              userHandle: g(k, 'UserHandle', 'userHandle') || null,
-              userName: g(k, 'UserName', 'userName') || null,
-              userDisplayName: g(k, 'UserDisplayName', 'userDisplayName') || null,
-              discoverable: g(k, 'Discoverable', 'discoverable') || null,
-              creationDate: g(k, 'CreationDate', 'creationDate') || null,
-            }));
-          }
-
-          createPayload.login = login;
-        }
-
-        // Fields
-        const fields = updated.Fields || updated.fields;
-        if (fields && fields.length > 0) {
-          createPayload.fields = fields.map(f => ({
-            type: f.Type ?? f.type ?? 0,
-            name: f.Name || f.name || null,
-            value: f.Value || f.value || null,
-            linkedId: f.LinkedId ?? f.linkedId ?? null,
-          }));
-        } else {
-          createPayload.fields = null;
-        }
-
-        // SecureNote / Card / Identity / SshKey — null for login type
-        createPayload.secureNote = null;
-        createPayload.card = null;
-        createPayload.identity = null;
-        createPayload.sshKey = null;
-
-        // Password history
-        const origPH = cipher.raw?._original?.PasswordHistory || cipher.raw?._original?.passwordHistory;
-        createPayload.passwordHistory = origPH ? origPH.map(ph => ({
-          lastUsedDate: ph.LastUsedDate || ph.lastUsedDate || null,
-          password: ph.Password || ph.password || null,
-        })) : null;
-
-        // Step A: Create the new cipher
-        const newCipher = await client.createCipher(createPayload);
-        console.log('[Save] Created new cipher:', newCipher.id || newCipher.Id);
-
-        // Step B: Delete the old cipher
-        try {
-          await client.softDeleteBulk([editedId]);
-          console.log('[Save] Soft-deleted old cipher:', editedId);
-        } catch (delErr) {
-          console.warn('[Save] Failed to delete old cipher (duplicate may remain):', delErr.message);
-          showToast(t('edit.save.server.old.fail'), 'warning');
-        }
-      } catch (err) {
-        console.error('[Save] Create-then-delete failed:', err);
-        showToast(t('server.save.fail.rollback', err.message), 'error');
-        await resyncVault();
-        return;
-      }
-    } else {
-      // ── Normal item: standard PUT update ──
-      try {
-        await client.updateCipher(cipher.id, updated);
-      } catch (err) {
-        console.error('[Save] Server updateCipher failed:', err);
-        showToast(t('server.save.fail.rollback', err.message), 'error');
-        await resyncVault();
-        return;
-      }
-    }
-
-    // ── Phase 3: 后台静默 resync 保持一致性 ──
-    resyncVault();
+    const draft = readDraft(cipher);
+    $('#detail-body').inert = true;
+    await writeItem(cipher, draft);
+    dirty = false;
   } catch (err) {
-    console.error('Save error:', err);
     showToast(`${t('detail.save.fail')}: ${err.message}`, 'error');
-    saveBtn.disabled = false;
-    saveBtn.textContent = t('edit.save.short');
+    return;
+  } finally {
+    saving = false;
+    $('#detail-body').inert = false;
+    button.disabled = false;
+    button.textContent = t('edit.btn.save');
   }
+  closeDetailDrawer();
+  showToast(t('edit.saved.ok'), 'success');
+  await resyncVault();
 }
-/**
- * Delete a cipher from detail/edit drawer
- * Shows confirmation, soft deletes, closes drawer, hot-updates all views
- */
-async function deleteCurrentCipher(cipher) {
-  showConfirm(
-    t('delete.confirm.title'),
-    t('delete.confirm.msg', cipher.decrypted?.name || t('item.untitled')),
-    async () => {
-      const deleteId = cipher.id;
 
-      // ── Phase 1: 乐观热更新 ──
-      moveItemsToTrash(new Set([deleteId]));
-      analysisResult = analyzeCiphers(allDecryptedCiphers);
-      healthResult = analyzeHealth(allDecryptedCiphers);
-      updateSidebarBadges();
+function deleteCurrentCipher(cipher) {
+  showConfirm(t('delete.confirm.title'), t('delete.confirm.msg', cipher.decrypted?.name || t('item.untitled')), async () => {
+    if (await runBatch('trash', [cipher.id])) {
+      dirty = false;
       closeDetailDrawer();
-      switchView(currentView);
-      showToast(t('delete.moved.trash'), 'success');
-
-      // ── Phase 2: 后台服务端删除 ──
-      try {
-        await client.softDeleteBulk([deleteId]);
-      } catch (err) {
-        console.error('[Delete] Server softDeleteBulk failed:', err);
-        showToast(t('server.delete.fail.rollback', err.message), 'error');
-        await resyncVault();
-        return;
-      }
-
-      // ── Phase 3: 后台 resync ──
-      resyncVault();
     }
-  );
+  });
 }
 
 function showConfirm(title, message, onConfirm) {
@@ -2454,6 +1895,7 @@ function showConfirm(title, message, onConfirm) {
   const cancelBtn = $('#modal-cancel');
 
   const cleanup = () => modal.close();
+  modal.onclose = () => { confirmBtn.onclick = cancelBtn.onclick = null; };
 
   confirmBtn.onclick = () => { cleanup(); onConfirm(); };
   cancelBtn.onclick = cleanup;
@@ -2464,6 +1906,13 @@ function showConfirm(title, message, onConfirm) {
 // ========================
 function showToast(message, type = 'info') {
   const container = $('#toast-container');
+  const modal = document.activeElement?.closest('dialog[open]');
+  if (modal && modal.id !== 'merge-progress-overlay') {
+    modal.append(container);
+    modal.addEventListener('close', () => {
+      if (container.parentElement === modal) document.body.append(container);
+    }, { once:true });
+  }
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
   toast.textContent = message;
@@ -2474,13 +1923,15 @@ function showToast(message, type = 'info') {
 // ========================
 // MERGE PROGRESS & REPORT
 // ========================
-function showMergeProgress() {
+function showMergeProgress(title = t('merge.merging')) {
+  $('#progress-title').textContent = title;
   const overlay = $('#merge-progress-overlay');
   const bar = $('#merge-progress-bar');
   const text = $('#merge-progress-text');
   bar.style.width = '0%';
   text.textContent = t('merge.progress.ready');
-  overlay.style.display = 'flex';
+  overlay.oncancel = event => event.preventDefault();
+  overlay.showModal();
 }
 
 function updateMergeProgress(pct, label) {
@@ -2492,7 +1943,7 @@ function updateMergeProgress(pct, label) {
 
 function hideMergeProgress() {
   const overlay = $('#merge-progress-overlay');
-  setTimeout(() => { overlay.style.display = 'none'; }, 300);
+  overlay.close();
 }
 
 function showMergeReport(successGroups, successDeletes, failures) {
@@ -2502,14 +1953,15 @@ function showMergeReport(successGroups, successDeletes, failures) {
   const closeBtn = $('#merge-report-close');
 
   const hasFails = failures.length > 0;
-  title.textContent = hasFails ? t('merge.report.partial') : t('merge.report.all.ok');
+  title.textContent = !hasFails ? t('merge.report.all.ok') :
+    (successGroups || successDeletes ? t('merge.report.partial') : t('merge.fail'));
 
   let html = '<div class="report-summary">';
   html += `<div><span class="success">${t('merge.report.success')}</span> ${successGroups} ${t('dup.groups')}`;
   if (successDeletes > 0) html += t('merge.report.deleted', successDeletes);
   html += '</div>';
   if (hasFails) {
-    html += `<div><span class="fail">${t('merge.report.failed')}</span> ${failures.length} ${t('dup.items')}</div>`;
+    html += `<div><span class="fail">${t('merge.report.failed')}</span> ${failures.length} ${t('dup.groups')}</div>`;
   }
   html += '</div>';
 
@@ -2518,8 +1970,8 @@ function showMergeReport(successGroups, successDeletes, failures) {
     for (const f of failures) {
       html += `<li>
         <div class="fail-detail">
-          <div class="fail-label">${escapeHtml(f.label)}</div>
-          <div class="fail-reason">${escapeHtml(f.reason)}</div>
+          <div class="fail-label">${escHtml(f.label)}</div>
+          <div class="fail-reason">${escHtml(f.reason)}</div>
         </div>
       </li>`;
     }
@@ -2527,273 +1979,56 @@ function showMergeReport(successGroups, successDeletes, failures) {
   }
 
   body.innerHTML = html;
-  modal.style.display = 'flex';
-  closeBtn.onclick = () => { modal.style.display = 'none'; };
-}
-
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+  modal.showModal();
+  closeBtn.onclick = () => { modal.close(); };
 }
 
 // ========================
-// DECRYPT VAULT
+// SYNC VAULT
 // ========================
-/**
- * Try to decrypt a single field with up to maxRetries attempts
- */
-async function decryptFieldWithRetry(cipherString, keys, maxRetries = 5, logEntries = null, fieldLabel = '') {
-  if (!cipherString) {
-    if (logEntries && fieldLabel) logEntries.push({ field: fieldLabel, status: 'skip', detail: t('decrypt.empty.field') });
-    return null;
+async function loadVault() {
+  const data = await client.sync();
+  const items = await decryptItems(data.Ciphers, symmetricKey);
+  const trash = await decryptItems(data.Trash, symmetricKey);
+  const folders = {};
+  for (const f of data.Folders) {
+    try { folders[f.Id] = await decryptToString(f.Name, symmetricKey) || t('item.unnamed.folder'); }
+    catch { folders[f.Id] = t('item.decrypt.fail'); }
   }
-  let lastErr = null;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      const result = await decryptToString(cipherString, keys);
-      if (logEntries && fieldLabel) logEntries.push({ field: fieldLabel, status: 'ok', detail: t('decrypt.ok.attempt', attempt + 1, maxRetries) });
-      return result;
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxRetries - 1) {
-        await new Promise(r => setTimeout(r, 50 * (attempt + 1)));
-      }
-    }
-  }
-  const errMsg = lastErr?.message || 'Unknown error';
-  console.debug(`Field decrypt failed after ${maxRetries} retries:`, errMsg);
-  if (logEntries && fieldLabel) logEntries.push({ field: fieldLabel, status: 'fail', detail: t('decrypt.failed.after', maxRetries, errMsg) });
-  return { __decryptFailed: true, error: errMsg };
+  allDecryptedCiphers = items;
+  allDecryptedTrash = trash;
+  folderMap = folders;
+  analysisResult = analyzeCiphers(items);
+  healthResult = analyzeHealth(items);
 }
 
-/** Extract usable value from decryptFieldWithRetry result; null if failed */
-function fieldValue(result) {
-  if (result && typeof result === 'object' && result.__decryptFailed) return null;
-  return result;
+function issueKeys() {
+  return new Set([...issuesByItem].flatMap(([id, issues]) => [...issues].map(issue => id + ':' + issue)));
 }
 
-/** Check if a decrypt result is a failure marker */
-function fieldFailed(result) {
-  return result && typeof result === 'object' && result.__decryptFailed === true;
-}
-
-/** Get error message from a failure marker */
-function fieldError(result) {
-  return (result && typeof result === 'object' && result.__decryptFailed) ? result.error : null;
-}
-
-async function decryptAllCiphers(syncData) {
-  const ciphers = syncData.Ciphers || [];
-  const decrypted = [];
-  let failCount = 0;
-
-  for (const cipher of ciphers) {
-    const decryptErrors = [];
-    const logEntries = []; // Detailed per-field log
-    logEntries.push({ field: t('decrypt.time'), status: 'info', detail: new Date().toLocaleString(getLocale() === 'zh' ? 'zh-CN' : 'en-US') });
-
-    // Determine the correct decryption key for this cipher
-    // Items with a per-cipher Key (e.g. Passkey items) are encrypted with their own key
-    let itemKey = symmetricKey;
-    const cipherKeyStr = cipher.Key || cipher.key;
-    if (cipherKeyStr) {
-      try {
-        itemKey = await decryptSymmetricKey(cipherKeyStr, symmetricKey);
-        logEntries.push({ field: 'Cipher Key', status: 'ok', detail: t('decrypt.cipher.key.ok') });
-      } catch (err) {
-        console.debug('[Decrypt] Failed to decrypt per-cipher Key:', err.message);
-        logEntries.push({ field: 'Cipher Key', status: 'fail', detail: t('decrypt.cipher.key.fail', err.message) });
-        // Fall back to master key — may still fail for individual fields
-      }
-    }
-
-    // Decrypt each field independently — partial success is OK
-    const rawName = await decryptFieldWithRetry(cipher.Name, itemKey, 5, logEntries, 'Name');
-    const rawNotes = await decryptFieldWithRetry(cipher.Notes, itemKey, 5, logEntries, 'Notes');
-
-    if (fieldFailed(rawName)) decryptErrors.push('name');
-    if (fieldFailed(rawNotes)) decryptErrors.push('notes');
-
-    const item = {
-      id: cipher.Id,
-      type: cipher.Type,
-      raw: cipher,
-      decrypted: {
-        name: fieldValue(rawName),
-        notes: fieldValue(rawNotes),
-        favorite: cipher.Favorite || false,
-        reprompt: cipher.Reprompt || 0,
-        organizationId: cipher.OrganizationId,
-        creationDate: cipher.CreationDate,
-      },
-    };
-
-    // Login type
-    if (cipher.Type === 1 && cipher.Login) {
-      const rawUsername = await decryptFieldWithRetry(cipher.Login.Username, itemKey, 5, logEntries, 'Username');
-      const rawPassword = await decryptFieldWithRetry(cipher.Login.Password, itemKey, 5, logEntries, 'Password');
-      const rawTotp = await decryptFieldWithRetry(cipher.Login.Totp, itemKey, 5, logEntries, 'TOTP');
-
-      if (fieldFailed(rawUsername)) decryptErrors.push('username');
-      if (fieldFailed(rawPassword)) decryptErrors.push('password');
-      if (fieldFailed(rawTotp)) decryptErrors.push('totp');
-
-      item.decrypted.username = fieldValue(rawUsername);
-      item.decrypted.password = fieldValue(rawPassword);
-      item.decrypted.totp = fieldValue(rawTotp);
-      item.decrypted.passwordRevisionDate = cipher.Login.PasswordRevisionDate;
-
-      if (cipher.Login.Uris) {
-        item.decrypted.uris = [];
-        for (let i = 0; i < cipher.Login.Uris.length; i++) {
-          const rawUri = await decryptFieldWithRetry(cipher.Login.Uris[i].Uri, itemKey, 5, logEntries, `URI ${i + 1}`);
-          if (fieldFailed(rawUri)) decryptErrors.push('uri');
-          item.decrypted.uris.push(fieldValue(rawUri));
-        }
-      }
-    }
-
-    // Card type
-    if (cipher.Type === 3 && cipher.Card) {
-      const card = cipher.Card;
-      const cardFieldMap = {
-        cardholderName: ['Cardholder', card.CardholderName || card.cardholderName],
-        number: ['Card number', card.Number || card.number],
-        expMonth: ['Expiry month', card.ExpMonth || card.expMonth],
-        expYear: ['Expiry year', card.ExpYear || card.expYear],
-        code: ['Security code', card.Code || card.code],
-        brand: ['Brand', card.Brand || card.brand],
-      };
-      item.decrypted.card = {};
-      for (const [k, [label, val]] of Object.entries(cardFieldMap)) {
-        const rawVal = await decryptFieldWithRetry(val, itemKey, 5, logEntries, `Card.${label}`);
-        if (fieldFailed(rawVal)) decryptErrors.push(`card.${k}`);
-        item.decrypted.card[k] = fieldValue(rawVal);
-      }
-    }
-
-    // Identity type
-    if (cipher.Type === 4 && cipher.Identity) {
-      const id = cipher.Identity;
-      item.decrypted.identity = {};
-      const identityFields = [
-        'Title', 'FirstName', 'MiddleName', 'LastName', 'Company',
-        'Email', 'Phone', 'Username', 'PassportNumber', 'LicenseNumber',
-        'SSN', 'Address1', 'Address2', 'Address3',
-        'City', 'State', 'PostalCode', 'Country',
-      ];
-      for (const field of identityFields) {
-        const key = field.charAt(0).toLowerCase() + field.slice(1);
-        const rawVal = await decryptFieldWithRetry(id[field] || id[key], itemKey, 5, logEntries, `Identity.${field}`);
-        if (fieldFailed(rawVal)) decryptErrors.push(`identity.${key}`);
-        item.decrypted.identity[key] = fieldValue(rawVal);
-      }
-    }
-
-    // SSH Key type
-    if (cipher.Type === 5 && (cipher.SshKey || cipher.sshKey)) {
-      const sk = cipher.SshKey || cipher.sshKey;
-      item.decrypted.sshKey = {};
-      const sshFields = {
-        PrivateKey: 'privateKey',
-        PublicKey: 'publicKey',
-        KeyFingerprint: 'keyFingerprint',
-      };
-      for (const [upper, lower] of Object.entries(sshFields)) {
-        const rawVal = await decryptFieldWithRetry(sk[upper] || sk[lower], itemKey, 5, logEntries, `SSH.${upper}`);
-        if (fieldFailed(rawVal)) decryptErrors.push(`sshKey.${lower}`);
-        item.decrypted.sshKey[lower] = fieldValue(rawVal);
-      }
-    }
-
-    // Custom fields
-    if (cipher.Fields && cipher.Fields.length > 0) {
-      item.decrypted.fields = [];
-      for (let i = 0; i < cipher.Fields.length; i++) {
-        const f = cipher.Fields[i];
-        const rawFName = await decryptFieldWithRetry(f.Name || f.name, itemKey, 5, logEntries, `Custom field[${i + 1}].label`);
-        const rawFValue = await decryptFieldWithRetry(f.Value || f.value, itemKey, 5, logEntries, `Custom field[${i + 1}].value`);
-        if (fieldFailed(rawFName)) decryptErrors.push('field.name');
-        if (fieldFailed(rawFValue)) decryptErrors.push('field.value');
-        const fieldType = f.Type ?? f.type ?? 0;
-        item.decrypted.fields.push({ name: fieldValue(rawFName), value: fieldValue(rawFValue), type: fieldType });
-      }
-    }
-
-    // Password history
-    if (cipher.PasswordHistory && cipher.PasswordHistory.length > 0) {
-      item.decrypted.passwordHistory = [];
-      for (let i = 0; i < cipher.PasswordHistory.length; i++) {
-        const ph = cipher.PasswordHistory[i];
-        const rawPw = await decryptFieldWithRetry(ph.Password || ph.password, itemKey, 5, logEntries, `Password history[${i + 1}]`);
-        if (fieldFailed(rawPw)) decryptErrors.push('passwordHistory');
-        item.decrypted.passwordHistory.push({
-          password: fieldValue(rawPw),
-          lastUsedDate: ph.LastUsedDate || ph.lastUsedDate,
-        });
-      }
-    }
-
-    // Store full log
-    item.decrypted.decryptLog = logEntries;
-
-    // Mark items with ANY decrypt failures
-    if (decryptErrors.length > 0) {
-      item.decrypted.decryptErrors = decryptErrors;
-      item.decrypted.error = `Fields failed: ${decryptErrors.join(', ')}`;
-      failCount++;
-    }
-
-    decrypted.push(item);
-  }
-
-  if (failCount > 0) {
-    console.warn(`${failCount}/${ciphers.length} items had decrypt failures`);
-  }
-
-  return decrypted;
-}
-
-// ========================
-// RE-SYNC
-// ========================
-async function resyncVault() {
-  if (isDemoMode) {
-    // Demo mode: re-analyze from memory, no API
-    analysisResult = analyzeCiphers(allDecryptedCiphers);
-    healthResult = analyzeHealth(allDecryptedCiphers);
-    selectedItems.clear();
-    updateBatchBar();
-    updateSidebarBadges();
-    renderFolderList();
-    switchView(currentView);
-    return;
-  }
-
-  vaultData = await client.sync();
-  allDecryptedCiphers = await decryptAllCiphers(vaultData);
-  allDecryptedTrash = await decryptAllCiphers({ Ciphers: vaultData.Trash || [] });
+function refreshViews() {
   analysisResult = analyzeCiphers(allDecryptedCiphers);
   healthResult = analyzeHealth(allDecryptedCiphers);
+  issuesByItem = healthIndex(healthResult);
+  deadUrlCheckDone = false;
+  deadUrlItems = [];
   selectedItems.clear();
   updateBatchBar();
-
-  // Rebuild folder map
-  folderMap = {};
-  if (vaultData.Folders) {
-    for (const f of vaultData.Folders) {
-      try {
-        folderMap[f.Id] = await decryptToString(f.Name, symmetricKey) || t('item.unnamed.folder');
-      } catch {
-        folderMap[f.Id] = t('item.decrypt.fail');
-      }
-    }
-  }
-
   updateSidebarBadges();
   renderFolderList();
   switchView(currentView);
+}
+
+function resyncVault() {
+  syncQueue = syncQueue.then(async () => {
+    if (!isDemoMode) await loadVault();
+    refreshViews();
+    return true;
+  }).catch(error => {
+    showToast(`${t('toast.sync.fail')}: ${error.message}`, 'error');
+    return false;
+  });
+  return syncQueue;
 }
 
 // ========================
@@ -2807,8 +2042,7 @@ function setupSyncButton() {
     btn.classList.add('syncing');
     btn.querySelector('span').textContent = t('syncing.label');
     try {
-      await resyncVault();
-      showToast(t('sync.vault.ok'), 'success');
+      if (await resyncVault()) showToast(t('sync.vault.ok'), 'success');
     } catch (err) {
       showToast(`${t('toast.sync.fail')}: ${err.message}`, 'error');
     } finally {
@@ -2822,16 +2056,7 @@ function setupSyncButton() {
 // LOGOUT
 // ========================
 function setupLogout() {
-  $('#logout-btn').addEventListener('click', () => {
-    clearSession();
-    client = null;
-    symmetricKey = null;
-    vaultData = null;
-    allDecryptedCiphers = [];
-    allDecryptedTrash = [];
-    if (isDemoMode) history.replaceState(null, '', location.pathname + location.search);
-    location.reload();
-  });
+  $('#logout-btn').onclick = () => endSession();
 }
 
 // ========================
@@ -2840,6 +2065,10 @@ function setupLogout() {
 function renderOverview() {
   const stats = analysisResult.stats;
   const health = healthResult;
+  const remaining = issueKeys();
+  const resolved = [...baselineIssues].filter(key => !remaining.has(key)).length;
+  const progress = `<p class="resolution">${L('本次会话已消除的问题','Issues cleared this session')} ${resolved}/${baselineIssues.size}
+    <progress max="${baselineIssues.size || 1}" value="${resolved}"></progress></p>`;
   const container = $('#view-overview');
 
   // Health ring
@@ -2919,14 +2148,9 @@ function renderDuplicatesView() {
   }
 
   if (filteredExactGroups.length === 0 && filteredSameGroups.length === 0) {
-    container.innerHTML = searchQuery.trim()
-      ? `<div class="empty-state">${t('dup.empty')}</div>`
-      : `<div class="empty-state">${t('dup.empty')}</div>`;
+    container.innerHTML = `<div class="empty-state">${t('review.no.matches')}</div>`;
     return;
   }
-
-  // Track filtered group indices for select all / deselect all
-  const filteredExactIndices = new Set(filteredExactGroups.map(g => groups.indexOf(g)));
 
   const exactCountLabel = searchQuery.trim()
     ? `${filteredExactGroups.length}/${exactGroups.length}`
@@ -2949,7 +2173,7 @@ function renderDuplicatesView() {
         <div class="dup-group" data-group-index="${globalIdx}">
           <div class="dup-group-header">
             <label class="group-checkbox">
-              <input type="checkbox" class="group-select" data-gi="${globalIdx}" data-filtered="true" checked>
+              <input type="checkbox" class="group-select" data-gi="${globalIdx}" data-filtered="true" ${group.autoMergeable ? 'checked' : ''}>
               ${group.pureDelete
                 ? `<span class="badge badge-pure-delete">${t('dup.candelete')}</span>`
                 : `<span class="badge badge-needs-merge">${t('dup.needmerge')}</span>`}
@@ -2962,7 +2186,7 @@ function renderDuplicatesView() {
               : ''}
           </div>
           <div class="dup-items">
-            ${group.items.map((item, ii) => renderExactDupItem(item, globalIdx, ii, ii === 0)).join('')}
+            ${group.items.map((item, ii) => renderExactDupItem(item, globalIdx, ii, ii === (group.selectedKeepIndex ?? 0))).join('')}
           </div>
         </div>`;
       }).join('')}
@@ -3009,7 +2233,7 @@ function renderDuplicatesView() {
   `;
 
   // Exact groups: radio handlers
-  container.querySelectorAll('input[type="radio"]').forEach(radio => {
+  container.querySelectorAll('.item-radio input[type="radio"]').forEach(radio => {
     radio.addEventListener('change', () => {
       const gi = parseInt(radio.dataset.gi);
       groups[gi].selectedKeepIndex = parseInt(radio.dataset.ii);
@@ -3021,9 +2245,6 @@ function renderDuplicatesView() {
       });
     });
   });
-  // Set defaults
-  groups.filter(g => g.type === 'exact').forEach(g => { g.selectedKeepIndex = 0; });
-
   // Merge button
   $('#merge-btn').onclick = () => handleMerge(groups);
   updateMergeCount();
@@ -3033,8 +2254,32 @@ function renderDuplicatesView() {
   });
 
   // Same-site checkbox listeners
-  container.querySelectorAll('.site-item-cb').forEach(cb => {
-    cb.addEventListener('change', updateMergeCount);
+  container.querySelectorAll('.site-group').forEach(group => {
+    const boxes = group.querySelectorAll('.site-item-cb');
+    const radios = group.querySelectorAll('.site-keep');
+    function syncKeep() {
+      const checked = [...boxes].filter(b => b.checked);
+      const canMerge = checked.length >= 2;
+      group.querySelector('.site-merge-btn').disabled = !canMerge;
+      for (const radio of radios) {
+        const row = radio.closest('.site-dup-item');
+        const enabled = canMerge && row.querySelector('.site-item-cb').checked;
+        radio.closest('label').hidden = !enabled;
+        if (!enabled) radio.checked = false;
+      }
+      if (canMerge && ![...radios].some(r => r.checked)) {
+        checked[0].closest('.site-dup-item').querySelector('.site-keep').checked = true;
+      }
+    }
+    syncKeep();
+    for (const radio of radios) radio.onchange = () => {
+      radio.closest('.site-dup-item').querySelector('.site-item-cb').checked = true;
+      updateMergeCount();
+    };
+    for (const cb of boxes) cb.onchange = () => {
+      syncKeep();
+      updateMergeCount();
+    };
   });
 
   // Select All / Deselect All buttons
@@ -3043,9 +2288,9 @@ function renderDuplicatesView() {
     container.querySelectorAll('.group-select[data-filtered="true"]').forEach(cb => { cb.checked = true; });
     updateMergeCount();
   });
-  // Deselect All (反选) — only toggles filtered (visible) groups
+  // Deselect all visible exact groups.
   $('#dup-deselect-all')?.addEventListener('click', () => {
-    container.querySelectorAll('.group-select[data-filtered="true"]').forEach(cb => { cb.checked = !cb.checked; });
+    container.querySelectorAll('.group-select[data-filtered="true"]').forEach(cb => { cb.checked = false; });
     updateMergeCount();
   });
 
@@ -3054,43 +2299,20 @@ function renderDuplicatesView() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const gi = parseInt(btn.dataset.gi);
-      handleSingleMerge(groups, gi, btn);
+      handleMerge(groups, gi);
     });
   });
 
-  // Batch delete selected items in duplicates view
-  $('#dup-batch-delete-btn')?.addEventListener('click', () => {
-    const ids = getDupSelectedItemIds();
-    if (ids.length === 0) { showToast(t('dup.select.delete.first'), 'warning'); return; }
-    showConfirm(
-      t('batch.delete.title'),
-      `${t('modal.confirm')} ${ids.length} ${t('batch.delete.msg')}`,
-      async () => {
-          const deleteSet = new Set(ids);
-
-          // ── Phase 1: 乐观热更新 ──
-          moveItemsToTrash(deleteSet);
-          analysisResult = analyzeCiphers(allDecryptedCiphers);
-          healthResult = analyzeHealth(allDecryptedCiphers);
-          updateSidebarBadges();
-          renderDuplicatesView();
-          showToast(`${ids.length} ${t('dup.items')} ${t('detail.delete.trash')}`, 'success');
-
-          // ── Phase 2: 后台服务端删除 ──
-          try {
-            for (let i = 0; i < ids.length; i += 100) {
-              await client.softDeleteBulk(ids.slice(i, i + 100));
-            }
-          } catch (err) {
-            console.error('[Delete] Server softDeleteBulk failed:', err);
-            showToast(t('server.delete.fail.rollback', err.message), 'error');
-            await resyncVault();
-            return;
-          }
-          resyncVault();
-      }
-    );
-  });
+  // A selected keeper must never be part of the separate trash action.
+  $('#dup-batch-delete-btn').onclick = () => {
+    const ids = getDupSelectedItemIds(true);
+    if (!ids.length) return;
+    const selected = new Set(ids);
+    const names = allDecryptedCiphers.filter(item => selected.has(item.id))
+      .map(item => item.decrypted.name || t('item.untitled'));
+    showConfirm(t('batch.delete.title'), t('batch.delete.msg', ids.length) + '\n' + names.join(', '),
+      () => runBatch('trash', ids));
+  };
 
   // Batch move selected items in duplicates view
   $('#dup-batch-move-btn')?.addEventListener('click', () => {
@@ -3122,7 +2344,7 @@ function renderDuplicatesView() {
 function groupItemsByUsername(items) {
   const map = new Map();
   for (const item of items) {
-    const user = item.decrypted?.username || '';
+    const user = item.decrypted.reprompt ? '' : item.decrypted?.username || '';
     if (!map.has(user)) map.set(user, []);
     map.get(user).push(item);
   }
@@ -3137,10 +2359,10 @@ function groupItemsByUsername(items) {
  */
 function renderExactDupItem(item, gi, ii, isFirst) {
   const passkeys = item.raw?.Login?.Fido2Credentials?.length || 0;
-  const uris = (item.decrypted?.uris || []).filter(Boolean);
+  const uris = item.decrypted?.reprompt ? [] : (item.decrypted?.uris || []).filter(Boolean);
 
   return `
-    <div class="dup-item ${isFirst ? 'keep-item' : 'remove-item'}" data-id="${item.id}">
+    <div class="dup-item ${isFirst ? 'keep-item' : 'remove-item'}" data-id="${escAttr(item.id)}">
       <label class="item-radio">
         <input type="radio" name="keep-${gi}" data-gi="${gi}" data-ii="${ii}" ${isFirst ? 'checked' : ''}>
         <span class="radio-label">${isFirst ? `${t('dup.keep')}` : `${t('dup.remove')}`}</span>
@@ -3148,7 +2370,7 @@ function renderExactDupItem(item, gi, ii, isFirst) {
       <div class="item-details">
         <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
         <div class="item-meta">
-          <span>${escHtml(item.decrypted?.username || '—')}</span>
+          <span>${escHtml(item.decrypted.reprompt ? '—' : item.decrypted?.username || '—')}</span>
           <span>${uris.length > 0 ? linkUri(uris[0]) : '—'}</span>
           ${passkeys > 0 ? `<span class="has-passkey">${passkeys} ${t('detail.passkey')}</span>` : ''}
           ${item.decrypted?.totp ? '<span class="has-totp">TOTP</span>' : ''}
@@ -3164,18 +2386,19 @@ function renderExactDupItem(item, gi, ii, isFirst) {
  */
 function renderSiteDupItem(item, gi) {
   const passkeys = item.raw?.Login?.Fido2Credentials?.length || 0;
-  const uris = (item.decrypted?.uris || []).filter(Boolean);
+  const uris = item.decrypted?.reprompt ? [] : (item.decrypted?.uris || []).filter(Boolean);
   const fields = item.decrypted?.fields?.length || 0;
 
   return `
-    <div class="dup-item site-dup-item" data-id="${item.id}">
+    <div class="dup-item site-dup-item" data-id="${escAttr(item.id)}">
       <label class="item-checkbox-label">
-        <input type="checkbox" class="site-item-cb" data-gi="${gi}" data-id="${item.id}">
+        <input type="checkbox" aria-label="${escAttr(item.decrypted.name || t('item.untitled'))}" class="site-item-cb" data-gi="${gi}" data-id="${escAttr(item.id)}">
       </label>
+      <label class="site-keep-label"><input type="radio" class="site-keep" name="site-${gi}" data-id="${escAttr(item.id)}">${t('dup.keep')}</label>
       <div class="item-details">
         <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
         <div class="item-meta">
-          <span>${escHtml(item.decrypted?.username || '—')}</span>
+          <span>${escHtml(item.decrypted.reprompt ? '—' : item.decrypted?.username || '—')}</span>
           <span>${uris.length > 0 ? linkUri(uris[0]) : '—'}</span>
           ${passkeys > 0 ? `<span class="has-passkey">${passkeys} ${t('detail.passkey')}</span>` : ''}
           ${item.decrypted?.totp ? '<span class="has-totp">TOTP</span>' : ''}
@@ -3196,21 +2419,21 @@ function updateMergeCount() {
   const parts = [];
   if (exactTotal > 0) parts.push(`${t('dup.exact')} ${exactChecked}/${exactTotal} ${t('dup.groups')}`);
   if (siteChecked > 0) parts.push(`${t('dup.samesite.badge')} ${siteChecked} ${t('dup.entries')}`);
-  el.textContent = parts.join(' · ') || t('batch.selected');
+  el.textContent = parts.join(' · ') || t('dup.merge.select.hint');
+  $('#dup-batch-move-btn').hidden = !siteChecked;
+  const deletable = getDupSelectedItemIds(true).length;
+  const trashButton = $('#dup-batch-delete-btn');
+  trashButton.hidden = !deletable;
+  trashButton.textContent = t('batch.delete') + ' (' + deletable + ')';
+  const incomplete = [...$$('.site-group')].some(group => group.querySelectorAll('.site-item-cb:checked').length === 1);
+  $('#merge-btn').disabled = incomplete || !(exactChecked || siteChecked);
 }
 
-/** Collect all selected item IDs from duplicates view checkboxes */
-function getDupSelectedItemIds() {
-  const ids = [];
-  // From same-site checkboxes
-  document.querySelectorAll('.site-item-cb:checked').forEach(cb => {
-    if (cb.dataset.id) ids.push(cb.dataset.id);
-  });
-  return ids;
+function getDupSelectedItemIds(excludeKeep = false) {
+  return [...$$('.site-item-cb:checked')]
+    .filter(cb => !excludeKeep || !cb.closest('.site-dup-item').querySelector('.site-keep').checked)
+    .map(cb => cb.dataset.id);
 }
-
-
-
 
 // ========================
 // RENDER: CORRUPTED VIEW
@@ -3259,15 +2482,15 @@ function renderCorruptedView() {
       }
       if (noName && !hasError) reasons.push(t('corrupted.reason.untitled'));
       const reasonHtml = reasons.map(r => `<span class="orphan-tag" style="color:#f87171">${r}</span>`).join('');
-      const uri = item.decrypted?.uris?.filter(Boolean)?.[0] || '';
+      const uri = item.decrypted.reprompt ? '' : item.decrypted?.uris?.filter(Boolean)?.[0] || '';
       return `
-      <div class="orphan-item selectable" data-id="${item.id}">
-        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
+      <div class="orphan-item selectable" data-id="${escAttr(item.id)}">
+        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${escAttr(item.id)}" ${checked} />
         <div class="item-info">
           <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
           <div class="item-meta">
             ${reasonHtml}
-            <span>${escHtml(item.decrypted?.username || '—')}</span>
+            <span>${escHtml(item.decrypted.reprompt ? '—' : item.decrypted?.username || '—')}</span>
             ${uri ? `<span>${linkUri(uri)}</span>` : ''}
             <span>${escHtml(folderMap[item.raw?.FolderId] || t('item.no.folder'))}</span>
           </div>
@@ -3310,233 +2533,60 @@ function renderCorruptedView() {
 // URL LIVENESS CHECK
 // ========================
 
-/** Major domain whitelist — always considered alive, skip checking */
-const ALIVE_DOMAIN_WHITELIST = new Set([
-  // Google
-  'google.com','mail.google.com','accounts.google.com','drive.google.com','docs.google.com',
-  'sheets.google.com','slides.google.com','photos.google.com','calendar.google.com',
-  'contacts.google.com','maps.google.com','meet.google.com','chat.google.com',
-  'play.google.com','cloud.google.com','firebase.google.com','analytics.google.com',
-  'adsense.google.com','adwords.google.com','search.google.com','translate.google.com',
-  'news.google.com','store.google.com','one.google.com','myaccount.google.com',
-  // YouTube
-  'youtube.com','www.youtube.com','studio.youtube.com','music.youtube.com',
-  // Apple
-  'apple.com','www.apple.com','icloud.com','www.icloud.com','appleid.apple.com',
-  'iforgot.apple.com','account.apple.com','support.apple.com','developer.apple.com',
-  'store.apple.com','music.apple.com','tv.apple.com','books.apple.com',
-  // Microsoft
-  'microsoft.com','www.microsoft.com','login.microsoftonline.com','outlook.live.com',
-  'outlook.com','live.com','office.com','onedrive.live.com','teams.microsoft.com',
-  'azure.microsoft.com','portal.azure.com','github.com','www.github.com',
-  'linkedin.com','www.linkedin.com',
-  // Amazon
-  'amazon.com','www.amazon.com','amazon.co.jp','amazon.co.uk','amazon.de',
-  'amazon.fr','amazon.es','amazon.it','amazon.ca','amazon.com.au',
-  'amazon.in','amazon.com.br','amazon.sg','aws.amazon.com','console.aws.amazon.com',
-  'signin.aws.amazon.com','prime.amazon.com',
-  // Meta / Facebook
-  'facebook.com','www.facebook.com','m.facebook.com','messenger.com',
-  'instagram.com','www.instagram.com','whatsapp.com','web.whatsapp.com',
-  'threads.net','www.threads.net','meta.com','about.meta.com',
-  // Twitter / X
-  'twitter.com','www.twitter.com','x.com','www.x.com',
-  // Netflix / Disney / Streaming
-  'netflix.com','www.netflix.com','disneyplus.com','www.disneyplus.com',
-  'hulu.com','www.hulu.com','hbomax.com','max.com','peacocktv.com',
-  'paramountplus.com','crunchyroll.com','spotify.com','open.spotify.com',
-  'account.spotify.com','soundcloud.com','www.soundcloud.com',
-  'twitch.tv','www.twitch.tv','bilibili.com','www.bilibili.com',
-  // Adobe
-  'adobe.com','www.adobe.com','account.adobe.com','creativecloud.adobe.com',
-  'behance.net','www.behance.net',
-  // Payment / Finance
-  'paypal.com','www.paypal.com','stripe.com','dashboard.stripe.com',
-  'wise.com','revolut.com','coinbase.com','binance.com','www.binance.com',
-  'kraken.com','blockchain.com',
-  // Cloud / DevOps
-  'netlify.com','app.netlify.com','heroku.com','dashboard.heroku.com',
-  'digitalocean.com','cloud.digitalocean.com','linode.com','vultr.com',
-  'cloudflare.com','dash.cloudflare.com','workers.dev',
-  'supabase.com','app.supabase.com','railway.app','render.com','fly.io',
-  // Dev tools
-  'stackoverflow.com','gitlab.com','bitbucket.org','npmjs.com','www.npmjs.com',
-  'pypi.org','hub.docker.com','figma.com','www.figma.com','notion.so','www.notion.so',
-  'slack.com','app.slack.com','discord.com','discord.gg','trello.com',
-  'atlassian.com','jira.atlassian.com','confluence.atlassian.com',
-  'codepen.io','replit.com','codesandbox.io',
-  // China majors
-  'baidu.com','www.baidu.com','pan.baidu.com','tieba.baidu.com',
-  'taobao.com','www.taobao.com','tmall.com','www.tmall.com',
-  'alipay.com','www.alipay.com','aliexpress.com','login.aliexpress.com',
-  'jd.com','www.jd.com','pinduoduo.com','meituan.com',
-  'weibo.com','www.weibo.com','weixin.qq.com','wx.qq.com',
-  'qq.com','mail.qq.com','im.qq.com','cloud.tencent.com',
-  'douyin.com','www.douyin.com','tiktok.com','www.tiktok.com',
-  'zhihu.com','www.zhihu.com','douban.com','www.douban.com',
-  'xiaohongshu.com','www.xiaohongshu.com',
-  '163.com','mail.163.com','126.com','mail.126.com',
-  'sohu.com','www.sohu.com','sina.com','www.sina.com',
-  'ctrip.com','www.ctrip.com','booking.com','www.booking.com',
-  'dianping.com','www.dianping.com',
-  // E-commerce / Shopping
-  'ebay.com','www.ebay.com','etsy.com','www.etsy.com',
-  'shopify.com','walmart.com','www.walmart.com','target.com','www.target.com',
-  'bestbuy.com','www.bestbuy.com','costco.com','www.costco.com',
-  'ikea.com','www.ikea.com','wish.com','www.wish.com',
-  // Social / Community
-  'reddit.com','www.reddit.com','old.reddit.com','tumblr.com','www.tumblr.com',
-  'pinterest.com','www.pinterest.com','quora.com','www.quora.com',
-  'medium.com','dev.to','hackernews.com','news.ycombinator.com',
-  'telegram.org','web.telegram.org','signal.org',
-  // Email
-  'protonmail.com','mail.proton.me','zoho.com','mail.zoho.com',
-  'tutanota.com','fastmail.com',
-  // Education / Reference
-  'wikipedia.org','en.wikipedia.org','zh.wikipedia.org',
-  'coursera.org','www.coursera.org','udemy.com','www.udemy.com',
-  'edx.org','www.edx.org','khanacademy.org',
-  // VPS / Hosting
-  'dmit.io','bandwagonhost.com','hostinger.com','namecheap.com',
-  'godaddy.com','bluehost.com','siteground.com','ovh.com','hetzner.com',
-  // Gaming
-  'steam.com','store.steampowered.com','steampowered.com',
-  'epicgames.com','www.epicgames.com','blizzard.com','battle.net',
-  'playstation.com','xbox.com','nintendo.com',
-  // Other major
-  'dropbox.com','www.dropbox.com','box.com','app.box.com',
-  'zoom.us','evernote.com','1password.com','bitwarden.com',
-  'lastpass.com','dashlane.com','nordvpn.com','expressvpn.com',
-  'canva.com','www.canva.com','grammarly.com','openai.com','chat.openai.com',
-  'anthropic.com','claude.ai','deepseek.com',
-]);
-
-/** Check if a domain or any of its parent domains is in the whitelist */
-function isDomainWhitelisted(domain) {
-  if (ALIVE_DOMAIN_WHITELIST.has(domain)) return true;
-  const parts = domain.split('.');
-  for (let i = 1; i < parts.length - 1; i++) {
-    if (ALIVE_DOMAIN_WHITELIST.has(parts.slice(i).join('.'))) return true;
-  }
-  return false;
-}
-
-/**
- * ONE-SHOT URL liveness check.
- * Once started, will not run again — even if called concurrently.
- */
 let _deadUrlCheckRunning = false;
+let exclusions = '', failedOrigins = new Map();
+
 async function checkDeadUrls() {
-  // ── Guard: one-shot + no concurrent ──
-  if (deadUrlCheckDone || _deadUrlCheckRunning) return;
+  if (_deadUrlCheckRunning) return;
+  const input = await promptDialog(t('deadurls.check.title'), `<p>${t('deadurls.check.desc')}</p>
+    <label>${L('排除域名及其子域或完整来源','Exclude domains and subdomains or exact origins')}
+    <textarea name="exclude" placeholder="example.org, https://host.example:8443">${escHtml(exclusions)}</textarea></label>`, t('deadurls.start'), null, true);
+  if (!input) return;
+  exclusions = input.get('exclude');
+  const snapshot = allDecryptedCiphers;
+  const targets = origins(snapshot, exclusions.toLowerCase().split(/[\s,，]+/).filter(Boolean).map(x => site(x)?.origin || x.replace(/^\*\./,'')));
   _deadUrlCheckRunning = true;
-
+  deadUrlCheckDone = false;
   deadUrlItems = [];
-  updateSidebarBadges();
-
-  const itemsWithUrls = allDecryptedCiphers.filter(c => {
-    if (c.type !== 1) return false; // Only check Login items
-    const uri = c.decrypted?.uris?.filter(Boolean)?.[0];
-    return uri && /^https?:\/\//i.test(uri);
-  });
-
-  if (itemsWithUrls.length === 0) {
-    deadUrlCheckDone = true;
-    updateSidebarBadges();
-    return;
-  }
-
-  // Deduplicate by domain, skip whitelisted
-  const domainMap = new Map();
-  for (const item of itemsWithUrls) {
-    const uri = item.decrypted.uris[0];
-    try {
-      const u = new URL(uri);
-      const domain = u.hostname.toLowerCase();
-      if (isDomainWhitelisted(domain)) continue; // skip known-good
-      if (!domainMap.has(domain)) domainMap.set(domain, []);
-      domainMap.get(domain).push(item);
-    } catch {
-      deadUrlItems.push(item);
-    }
-  }
-
-  async function isDomainAlive(domain) {
-    if (isDemoMode) return !domain.endsWith('.invalid');
-    const TIMEOUT = 3000;
-    const fetchProbe = (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), TIMEOUT);
+  failedOrigins.clear();
+  deadUrlCheckProgress = { checked: 0, total: targets.size };
+  renderDeadUrlsView();
+  const queue = [...targets.keys()];
+  const worker = async () => {
+    while (queue.length && snapshot === allDecryptedCiphers) {
+      const origin = queue.pop();
       try {
-        await fetch(`https://${domain}/favicon.ico`, { method: 'GET', mode: 'no-cors', signal: controller.signal });
-        return true;
-      } catch { throw new Error('fetch failed'); }
-      finally { clearTimeout(timer); }
-    })();
-    const imgProbe = new Promise((resolve, reject) => {
-      const img = new Image();
-      const timer = setTimeout(() => { img.src = ''; reject(new Error('img timeout')); }, TIMEOUT);
-      img.onload = () => { clearTimeout(timer); resolve(true); };
-      img.onerror = () => { clearTimeout(timer); reject(new Error('img error')); };
-      img.src = `https://${domain}/favicon.ico?_t=${Date.now()}`;
-    });
-    try { await Promise.any([fetchProbe, imgProbe]); return true; }
-    catch { return false; }
-  }
-
-  // Check with concurrency + progress
-  const CONCURRENCY = 10;
-  const domains = Array.from(domainMap.keys());
-  const deadDomains = new Set();
-  deadUrlCheckProgress = { checked: 0, total: domains.length };
-
-  const updateProgress = () => {
-    const badge = $('#badge-dead-urls');
-    if (badge) badge.textContent = `${deadUrlCheckProgress.checked}/${deadUrlCheckProgress.total}`;
-    // Update progress bar if user is viewing this page
-    const bar = document.getElementById('dead-url-progress-fill');
-    if (bar) bar.value = deadUrlCheckProgress.checked;
-    const label = document.getElementById('dead-url-progress-label');
-    if (label) label.textContent = `${deadUrlCheckProgress.checked} / ${deadUrlCheckProgress.total} ${t('deadurls.progress.domains')}`;
+        if (isDemoMode) {
+          if (new URL(origin).hostname.endsWith('.invalid')) throw new Error('Demo');
+        } else {
+          await fetch(origin + '/', { method: 'HEAD', mode: 'no-cors', signal: AbortSignal.timeout(4500),
+            credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'manual', cache: 'no-store' });
+        }
+      } catch {
+        for (const id of targets.get(origin)) {
+          if (!failedOrigins.has(id)) failedOrigins.set(id, []);
+          failedOrigins.get(id).push(origin);
+        }
+      }
+      deadUrlCheckProgress.checked++;
+      if ($('#dead-url-progress-fill')) $('#dead-url-progress-fill').value = deadUrlCheckProgress.checked;
+      if ($('#dead-url-progress-label')) $('#dead-url-progress-label').textContent = `${deadUrlCheckProgress.checked} / ${targets.size}`;
+    }
   };
-  updateProgress();
-  if (currentView === 'dead-urls') renderDeadUrlsView();
-
-  for (let i = 0; i < domains.length; i += CONCURRENCY) {
-    const batch = domains.slice(i, i + CONCURRENCY);
-    await Promise.allSettled(
-      batch.map(async (domain) => {
-        const alive = await isDomainAlive(domain);
-        if (!alive) deadDomains.add(domain);
-        deadUrlCheckProgress.checked++;
-        updateProgress();
-      })
-    );
+  await Promise.all(Array.from({ length: 6 }, worker));
+  _deadUrlCheckRunning = false;
+  if (snapshot === allDecryptedCiphers) {
+    deadUrlItems = snapshot.filter(c => failedOrigins.has(c.id));
+    deadUrlCheckDone = true;
   }
-
-  for (const [domain, items] of domainMap) {
-    if (deadDomains.has(domain)) deadUrlItems.push(...items);
-  }
-
-  // Dedup by item ID — prevent same item appearing multiple times
-  const seenIds = new Set();
-  deadUrlItems = deadUrlItems.filter(item => {
-    if (seenIds.has(item.id)) return false;
-    seenIds.add(item.id);
-    return true;
-  });
-
-  deadUrlCheckDone = true;
   updateSidebarBadges();
-  // Re-render results — use switchView to ensure container stays visible
   if (currentView === 'dead-urls') switchView('dead-urls');
 }
 
-// ========================
-// RENDER: DEAD URLS VIEW
-// ========================
 function renderDeadUrlsView() {
   const container = $('#view-dead-urls');
+  const recheck = `<button class="btn-outline" id="recheck">${L('重新检测','Recheck')}</button>`;
+  container.onclick = event => { if (event.target.closest('#recheck')) checkDeadUrls(); };
 
   // ── Not started yet: show start button ──
   if (!deadUrlCheckDone && !_deadUrlCheckRunning) {
@@ -3546,10 +2596,7 @@ function renderDeadUrlsView() {
         <p>${t('deadurls.check.desc')}</p>
         <button id="start-dead-url-check-btn" class="btn-primary">${t('deadurls.start')}</button>
       </div>`;
-    container.querySelector('#start-dead-url-check-btn')?.addEventListener('click', () => {
-      checkDeadUrls();
-      renderDeadUrlsView();
-    });
+    container.querySelector('#start-dead-url-check-btn')?.addEventListener('click', checkDeadUrls);
     return;
   }
 
@@ -3567,7 +2614,7 @@ function renderDeadUrlsView() {
   }
 
   if (deadUrlItems.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('deadurls.all.ok')}</div>`;
+    container.innerHTML = `<div class="empty-state">${deadUrlCheckProgress.total ? t('deadurls.all.ok') : L('没有可检测的来源','No eligible origins')} ${recheck}</div>`;
     return;
   }
 
@@ -3577,14 +2624,14 @@ function renderDeadUrlsView() {
   }
 
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('deadurls.search.empty')}</div>`;
+    container.innerHTML = `<div class="empty-state">${t('deadurls.search.empty')} ${recheck}</div>`;
     return;
   }
 
   const allSelected = filtered.length > 0 && filtered.every(c => selectedItems.has(c.id));
 
   container.innerHTML = `
-    <header class="entry-heading"><h1>${t('deadurls.title')} <small>${filtered.length}</small></h1></header>
+    <header class="entry-heading"><h1>${t('deadurls.title')} <small>${filtered.length}</small></h1>${recheck}</header>
     <div class="review-tools">
       <label class="select-all-label">
         <input type="checkbox" id="deadurl-select-all-cb" ${allSelected ? 'checked' : ''} />
@@ -3593,16 +2640,16 @@ function renderDeadUrlsView() {
     </div>
     ${filtered.map(item => {
       const checked = selectedItems.has(item.id) ? 'checked' : '';
-      const uri = item.decrypted?.uris?.filter(Boolean)?.[0] || '';
+      const uri = failedOrigins.get(item.id)?.join(', ');
       return `
-      <div class="orphan-item selectable" data-id="${item.id}">
-        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
+      <div class="orphan-item selectable" data-id="${escAttr(item.id)}">
+        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${escAttr(item.id)}" ${checked} />
         <div class="item-info">
           <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
           <div class="item-meta">
             <span class="orphan-tag" style="color:var(--danger)">${t('deadurls.unreachable')}</span>
-            <span>${escHtml(item.decrypted?.username || '—')}</span>
-            ${uri ? `<span>${linkUri(uri)}</span>` : ''}
+            <span>${escHtml(item.decrypted.reprompt ? '—' : item.decrypted?.username || '—')}</span>
+            ${uri ? `<span>${escHtml(uri)}</span>` : ''}
             <span>${escHtml(folderMap[item.raw?.FolderId] || t('item.no.folder'))}</span>
           </div>
         </div>
@@ -3644,38 +2691,29 @@ function renderDeadUrlsView() {
 // ========================
 // RENDER: TYPE-FILTERED VIEW (Card, Identity, Note, SSH Key)
 // ========================
-function renderTypeFilteredView(viewName, typeId) {
+function renderTypeFilteredView(view, type) {
+  renderInventory(view, allDecryptedCiphers.filter(c => c.type === type), typeName(type), type);
+}
+
+function renderFavoritesView() {
+  renderInventory('favorites', allDecryptedCiphers.filter(c => c.raw.Favorite || c.decrypted.favorite), t('nav.favorites'));
+}
+
+function renderNoFolderView() {
+  renderInventory('nofolder', allDecryptedCiphers.filter(c => !c.raw.FolderId), t('item.no.folder'));
+}
+
+function renderInventory(viewName, items, title, createType) {
   listScroll?.abort();
-  const container = $(`#view-${viewName}`);
-  const items = allDecryptedCiphers.filter(c => (c.raw?.Type ?? c.raw?.type) === typeId);
-  const title = typeName(typeId);
-  const name = typeName(typeId);
-
-  if (items.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('type.empty', name)}</div>
-      <div style="text-align:center;margin-top:16px">
-        <button class="btn-primary create-item-btn" data-type="${typeId}" style="padding:10px 28px;border-radius:var(--radius-sm)">${t('type.new', name)}</button>
-      </div>`;
-    container.querySelector('.create-item-btn')?.addEventListener('click', () => openCreateDrawer(typeId));
-    return;
-  }
-
-  let filtered = items;
-  if (searchQuery.trim()) {
-    filtered = items.filter(matchesSearch);
-  }
-
-  if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('type.search.empty', name)}</div>`;
-    return;
-  }
-
-  const allSelected = filtered.length > 0 && filtered.every(c => selectedItems.has(c.id));
-
+  const container = $('#view-' + viewName);
+  container.classList.add('inventory');
+  const filtered = searchQuery.trim() ? items.filter(matchesSearch) : [...items];
+  const index = new Map(filtered.map(item => [item.id,item]));
   // Type-specific subtitle helper
   const getSubtitle = (item) => {
     const dec = item.decrypted;
-    switch (typeId) {
+    if (dec.reprompt) return t('detail.reprompt.enabled');
+    switch (item.type) {
       case 1: { // Login
         const user = dec?.username || '';
         const uri = dec?.uris?.filter(Boolean)?.[0] || '';
@@ -3705,22 +2743,17 @@ function renderTypeFilteredView(viewName, typeId) {
     }
   };
 
-  // === Group items by first letter (A-Z + #, supports Chinese pinyin) ===
-  const letterGroups = {};
-  for (const c of filtered) {
-    const firstChar = getFirstLetter(c.decrypted?.name || '');
-    if (!letterGroups[firstChar]) letterGroups[firstChar] = [];
-    letterGroups[firstChar].push(c);
+  const grouped = viewName !== 'folder' || sortId === 'name-asc';
+  const initials = new Map();
+  if (grouped) {
+    for (const item of filtered) initials.set(item, getFirstLetter(item.decrypted.name || ''));
+    filtered.sort((a,b) => initials.get(a).localeCompare(initials.get(b)) ||
+      (a.decrypted.name || '').localeCompare(b.decrypted.name || ''));
   }
-  const sortedLetters = Object.keys(letterGroups).sort((a, b) => {
-    if (a === '#') return 1; if (b === '#') return -1;
-    return a.localeCompare(b);
-  });
-  const hasGroups = sortedLetters.length > 0 && filtered.length > 0;
-
   const renderItem = (item) => {
     const checked = selectedItems.has(item.id) ? 'checked' : '';
     const name = escHtml(item.decrypted?.name || t('item.untitled'));
+    const typeId = item.type;
     const subtitle = getSubtitle(item);
     const folder = escHtml(folderMap[item.raw?.FolderId] || t('item.no.folder'));
     const hasPasskey = typeId === 1 && (item.raw?.Login?.Fido2Credentials?.length || 0) > 0;
@@ -3728,8 +2761,9 @@ function renderTypeFilteredView(viewName, typeId) {
     const tags = (hasPasskey ? '<span class="mini-tag passkey">Passkey</span>' : '') +
                  (hasTotp ? '<span class="mini-tag totp">TOTP</span>' : '');
     return `
-    <div class="orphan-item selectable" data-id="${item.id}">
-      <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
+    <div class="orphan-item selectable" data-id="${escAttr(item.id)}">
+      <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${escAttr(item.id)}" ${checked} />
+      ${siteIcon(item)}
       <div class="item-info">
         <button type="button" class="entry-name item-name">${name}</button>
         <div class="item-meta">
@@ -3737,338 +2771,128 @@ function renderTypeFilteredView(viewName, typeId) {
           <span class="entry-folder">${folder}</span>
         </div>
       </div>
+      ${typeId === 1 ? quickActions(item) : ''}
       ${tags ? `<div class="item-tags">${tags}</div>` : ''}
     </div>`;
   };
 
-  container.innerHTML = `
-    <header class="entry-heading"><h1>${title} <small>${filtered.length}</small></h1>
-      <button class="btn-primary create-item-btn" data-type="${typeId}">${t('type.new.short')}</button>
-    </header>
-    <label class="entry-select select-all-label"><input type="checkbox" id="${viewName}-select-all-cb" ${allSelected ? 'checked' : ''}> ${t('select.all')}</label>
-    <div class="all-items-body" style="position:relative">
-      ${hasGroups ? `
-        <div class="az-index-strip" id="az-index-strip-${viewName}">
-          ${sortedLetters.map(l => `<button class="az-index-letter" data-letter="${l}">${l}</button>`).join('')}
-        </div>
-      ` : ''}
-      <div class="all-items-list">
-        ${sortedLetters.map(letter => `
-          <div class="letter-section" id="letter-section-${viewName}-${letter}">
-            <div class="letter-section-header">${letter}</div>
-            ${letterGroups[letter].map(renderItem).join('')}
-          </div>
-        `).join('')}
-      </div>
-    </div>
-  `;
-
-  // Create item button
-  container.querySelector('.create-item-btn')?.addEventListener('click', () => openCreateDrawer(typeId));
-
-  // A-Z Index click → scroll to section
-  container.querySelectorAll('.az-index-letter').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const letter = btn.dataset.letter;
-      const section = document.getElementById(`letter-section-${viewName}-${letter}`);
-      if (section) section.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
+  const letters = new Map();
+  if (grouped) filtered.forEach((item,i) => {
+    const letter = initials.get(item);
+    if (!letters.has(letter)) letters.set(letter,i);
   });
-
-  // Scroll spy: highlight active letter
-  const mainContent = document.querySelector('.main-content');
-  if (mainContent && hasGroups) {
-    const onScroll = () => {
-      const strip = document.getElementById(`az-index-strip-${viewName}`);
-      if (!strip) return;
-      const sections = container.querySelectorAll('.letter-section');
-      let activeLetter = sortedLetters[0];
-      for (const sec of sections) {
-        const rect = sec.getBoundingClientRect();
-        if (rect.top <= 120) {
-          activeLetter = sec.id.replace(`letter-section-${viewName}-`, '');
-        }
-      }
-      strip.querySelectorAll('.az-index-letter').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.letter === activeLetter);
-      });
-    };
-    listScroll?.abort();
-    listScroll = new AbortController();
-    mainContent.addEventListener('scroll', onScroll, { passive: true, signal: listScroll.signal });
-    requestAnimationFrame(onScroll);
+  container.innerHTML = `<header class="entry-heading"><h1>${escHtml(title)} <small>${filtered.length}</small></h1>
+    ${createType ? `<button class="btn-primary create-item-btn">${t('type.new.short')}</button>` : ''}</header>
+    ${!filtered.length ? `<div class="empty-state">${t('review.no.matches')}</div>` : `
+    <label class="entry-select select-all-label"><input type="checkbox" id="${viewName}-select-all-cb"> ${t('select.all')}</label>
+    <div class="all-items-body"><div class="az-index-strip">
+    ${[...letters].map(([l,i]) => `<button class="az-index-letter" data-go="${i}">${escHtml(l)}</button>`).join('')}</div>
+    <div class="all-items-list"></div></div>`}`;
+  container.querySelector('.create-item-btn')?.addEventListener('click', () => openCreateDrawer(createType));
+  container.onclick = container.onchange = null;
+  if (!filtered.length) return;
+  const list = container.querySelector('.all-items-list');
+  const parent = $('#main-content');
+  const toggle = container.querySelector('.select-all-label input');
+  const height = compact ? 52 : 78;
+  const virtual = filtered.length > 150;
+  const rows = document.createElement('div');
+  rows.className = 'letter-section rows';
+  rows.style.setProperty('--row-h', height + 'px');
+  list.append(rows);
+  const bar = $('.top-bar');
+  const jumpButtons = [...container.querySelectorAll('[data-go]')];
+  let first = 0, last = 0, current;
+  // Keep overlapping rows mounted so scrolling preserves focus, selection and icons.
+  function paint() {
+    const offset = bar.getBoundingClientRect().bottom - list.getBoundingClientRect().top;
+    const visible = Math.max(0, Math.min(filtered.length-1, Math.floor((offset+8)/height)));
+    const active = jumpButtons.findLast(button => Number(button.dataset.go) <= visible);
+    if (current !== active) {
+      current?.classList.remove('active');
+      current?.removeAttribute('aria-current');
+      active?.classList.add('active');
+      active?.setAttribute('aria-current','location');
+      current = active;
+    }
+    const start = virtual ? Math.max(0, visible-8) : 0;
+    const end = virtual ? Math.min(filtered.length, start + Math.ceil(parent.clientHeight/height)+18) : filtered.length;
+    if (start === first && end === last) return;
+    if (start >= last || end <= first) {
+      rows.innerHTML = filtered.slice(start,end).map(renderItem).join('');
+    } else {
+      for (let i = first; i < start; i++) rows.firstElementChild.remove();
+      for (let i = last; i > end; i--) rows.lastElementChild.remove();
+      if (start < first) rows.insertAdjacentHTML('afterbegin', filtered.slice(start,first).map(renderItem).join(''));
+      if (end > last) rows.insertAdjacentHTML('beforeend', filtered.slice(last,end).map(renderItem).join(''));
+    }
+    rows.style.paddingBlock = `${start*height}px ${(filtered.length-end)*height}px`;
+    first = start;
+    last = end;
   }
-
-  // Checkbox events
-  container.querySelectorAll('.item-cb').forEach(cb => {
-    cb.addEventListener('change', (e) => {
-      e.stopPropagation();
-      if (cb.checked) selectedItems.add(cb.dataset.id);
-      else selectedItems.delete(cb.dataset.id);
-      updateBatchBar();
-    });
-  });
-
-  // Select all
-  $(`#${viewName}-select-all-cb`)?.addEventListener('change', (e) => {
-    filtered.forEach(c => {
-      if (e.target.checked) selectedItems.add(c.id);
-      else selectedItems.delete(c.id);
-    });
+  function update() {
+    toggle.checked = selectedItems.size === filtered.length;
+    toggle.indeterminate = selectedItems.size > 0 && !toggle.checked;
     updateBatchBar();
-    renderTypeFilteredView(viewName, typeId);
-  });
-
-  // Click row to open detail
-  container.querySelectorAll('.orphan-item').forEach(el => {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('.item-cb, a')) return;
-      const cipher = allDecryptedCiphers.find(c => c.id === el.dataset.id);
-      if (cipher) openDetailDrawer(cipher);
-    });
-  });
-}
-
-// ========================
-// RENDER: FAVORITES VIEW
-// ========================
-function renderFavoritesView() {
-  const container = $('#view-favorites');
-  const items = allDecryptedCiphers.filter(c => c.raw?.Favorite || c.decrypted?.favorite);
-
-  if (items.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('favorites.empty')}<br><small style="color:var(--text-secondary)">${t('favorites.hint')}</small></div>`;
-    return;
   }
-
-  let filtered = items;
-  if (searchQuery.trim()) {
-    filtered = items.filter(matchesSearch);
+  function go(i, focus = false) {
+    const target = filtered[i];
+    if (!target) return;
+    const top = list.getBoundingClientRect().top + i*height;
+    const min = bar.getBoundingClientRect().bottom + 8;
+    const max = parent.getBoundingClientRect().bottom - height - 8;
+    if (!focus || top < min) parent.scrollTop += top - min;
+    else if (top > max) parent.scrollTop += top - max;
+    paint();
+    if (focus) list.querySelectorAll('.entry-name')[i-first]?.focus({ preventScroll: true });
   }
-
-  if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('favorites.search.empty')}</div>`;
-    return;
-  }
-
-  const allSelected = filtered.length > 0 && filtered.every(c => selectedItems.has(c.id));
-
-
-  container.innerHTML = `
-    <header class="entry-heading"><h1>${t('favorites.title')} <small>${filtered.length}</small></h1></header>
-    <div class="review-tools">
-      <label class="select-all-label">
-        <input type="checkbox" id="favorites-select-all-cb" ${allSelected ? 'checked' : ''} />
-        ${t('select.all')}
-      </label>
-    </div>
-    ${filtered.map(item => {
-      const checked = selectedItems.has(item.id) ? 'checked' : '';
-      const name = escHtml(item.decrypted?.name || t('item.untitled'));
-      const folder = escHtml(folderMap[item.raw?.FolderId] || t('item.no.folder'));
-      const subtitle = item.type === 1
-        ? (item.decrypted?.username ? item.decrypted.username : '—')
-        : item.type === 3
-        ? (item.decrypted?.card?.brand || typeName(3))
-        : item.type === 4
-        ? ([item.decrypted?.identity?.firstName, item.decrypted?.identity?.lastName].filter(Boolean).join(' ') || typeName(4))
-        : item.type === 2
-        ? (item.decrypted?.notes?.substring(0, 40) || typeName(2))
-        : item.type === 5
-        ? (item.decrypted?.sshKey?.keyFingerprint?.substring(0, 30) || typeName(5))
-        : '—';
-      return `
-      <div class="orphan-item selectable" data-id="${item.id}">
-        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
-        <div class="item-info">
-          <button type="button" class="entry-name item-name">${name}</button>
-          <div class="item-meta">
-            <span>${escHtml(subtitle)}</span>
-            <span>${folder}</span>
-          </div>
-        </div>
-      </div>`;
-    }).join('')}
-  `;
-
-  // Checkbox events
-  container.querySelectorAll('.item-cb').forEach(cb => {
-    cb.addEventListener('change', (e) => {
-      e.stopPropagation();
-      if (cb.checked) selectedItems.add(cb.dataset.id);
-      else selectedItems.delete(cb.dataset.id);
-      updateBatchBar();
-    });
-  });
-
-  // Select all
-  $('#favorites-select-all-cb')?.addEventListener('change', (e) => {
-    filtered.forEach(c => {
-      if (e.target.checked) selectedItems.add(c.id);
-      else selectedItems.delete(c.id);
-    });
-    updateBatchBar();
-    renderFavoritesView();
-  });
-
-  // Click row to open detail
-  container.querySelectorAll('.orphan-item').forEach(el => {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('.item-cb, a')) return;
-      const cipher = allDecryptedCiphers.find(c => c.id === el.dataset.id);
-      if (cipher) openDetailDrawer(cipher);
-    });
-  });
-}
-
-// ========================
-// RENDER: NO FOLDER VIEW
-// ========================
-function renderNoFolderView() {
-  const container = $('#view-nofolder');
-  const items = allDecryptedCiphers.filter(c => !c.raw?.FolderId);
-
-  // Filter by search
-  let filteredItems = items;
-  if (searchQuery.trim()) {
-    filteredItems = items.filter(matchesSearch);
-  }
-
-  if (filteredItems.length === 0) {
-    container.innerHTML = searchQuery.trim()
-      ? `<div class="empty-state">${t('nofolder.search.empty')}</div>`
-      : `<div class="empty-state">${t('nofolder.empty')}</div>`;
-    return;
-  }
-
-  const allSelected = filteredItems.length > 0 && filteredItems.every(c => selectedItems.has(c.id));
-
-  // === Group items by first letter (A-Z + #, supports Chinese pinyin) ===
-  const letterGroups = {};
-  for (const c of filteredItems) {
-    const firstChar = getFirstLetter(c.decrypted?.name || '');
-    if (!letterGroups[firstChar]) letterGroups[firstChar] = [];
-    letterGroups[firstChar].push(c);
-  }
-  const sortedLetters = Object.keys(letterGroups).sort((a, b) => {
-    if (a === '#') return 1; if (b === '#') return -1;
-    return a.localeCompare(b);
-  });
-  const hasGroups = sortedLetters.length > 0 && filteredItems.length > 0;
-
-  const renderItem = (item) => {
-    const uri = item.decrypted?.uris?.filter(Boolean)?.[0] || '';
-    const checked = selectedItems.has(item.id) ? 'checked' : '';
-    return `
-      <div class="orphan-item selectable" data-id="${item.id}">
-        <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
-        <div class="item-info">
-          <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
-          <div class="item-meta">
-            <span>${escHtml(item.decrypted?.username || '—')}</span>
-            ${uri ? `<span>${linkUri(uri)}</span>` : `<span class="orphan-tag">${t('filter.no.url')}</span>`}
-          </div>
-        </div>
-      </div>`;
+  listScroll = new AbortController();
+  const signal = listScroll.signal;
+  parent.addEventListener('scroll', () => paint(), { passive:true, signal });
+  window.addEventListener('resize', () => paint(), { signal });
+  container.onchange = e => {
+    if (e.target === toggle) {
+      selectedItems = new Set(toggle.checked ? index.keys() : []);
+      for (const cb of rows.querySelectorAll('.item-cb')) cb.checked = toggle.checked;
+    } else if (e.target.matches('.item-cb')) {
+      if (e.target.checked) selectedItems.add(e.target.dataset.id);
+      else selectedItems.delete(e.target.dataset.id);
+    }
+    update();
   };
-
-  container.innerHTML = `
-    <header class="entry-heading"><h1>${t('nofolder.title')} <small>${filteredItems.length}</small></h1></header>
-    <div class="review-tools">
-      <label class="select-all-label">
-        <input type="checkbox" id="nofolder-select-all-cb" ${allSelected ? 'checked' : ''} />
-        ${t('select.all')}
-      </label>
-    </div>
-    <div class="all-items-body" style="position:relative">
-      ${hasGroups ? `
-        <div class="az-index-strip" id="az-index-strip-nofolder">
-          ${sortedLetters.map(l => `<button class="az-index-letter" data-letter="${l}">${l}</button>`).join('')}
-        </div>
-      ` : ''}
-      <div class="all-items-list">
-        ${sortedLetters.map(letter => `
-          <div class="letter-section" id="letter-section-nofolder-${letter}">
-            <div class="letter-section-header">${letter}</div>
-            ${letterGroups[letter].map(renderItem).join('')}
-          </div>
-        `).join('')}
-      </div>
-    </div>
-  `;
-
-  // A-Z Index click → scroll to section
-  container.querySelectorAll('.az-index-letter').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const letter = btn.dataset.letter;
-      const section = document.getElementById(`letter-section-nofolder-${letter}`);
-      if (section) section.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-  });
-
-  // Scroll spy: highlight active letter
-  const mainContent = document.querySelector('.main-content');
-  if (mainContent && hasGroups) {
-    const onScroll = () => {
-      const strip = document.getElementById('az-index-strip-nofolder');
-      if (!strip) return;
-      const sections = container.querySelectorAll('.letter-section');
-      let activeLetter = sortedLetters[0];
-      for (const sec of sections) {
-        const rect = sec.getBoundingClientRect();
-        if (rect.top <= 120) {
-          activeLetter = sec.id.replace('letter-section-nofolder-', '');
-        }
-      }
-      strip.querySelectorAll('.az-index-letter').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.letter === activeLetter);
-      });
-    };
-    listScroll?.abort();
-    listScroll = new AbortController();
-    mainContent.addEventListener('scroll', onScroll, { passive: true, signal: listScroll.signal });
-    requestAnimationFrame(onScroll);
-  }
-
-  // Checkbox events
-  container.querySelectorAll('.item-cb').forEach(cb => {
-    cb.addEventListener('change', (e) => {
-      e.stopPropagation();
-      if (cb.checked) selectedItems.add(cb.dataset.id);
-      else selectedItems.delete(cb.dataset.id);
-      updateBatchBar();
-    });
-  });
-
-  // Select all — operate on filtered set
-  $('#nofolder-select-all-cb')?.addEventListener('change', (e) => {
-    filteredItems.forEach(c => {
-      if (e.target.checked) selectedItems.add(c.id);
-      else selectedItems.delete(c.id);
-    });
-    updateBatchBar();
-    renderNoFolderView();
-  });
-
-  // Click row to open detail (but not on checkbox)
-  container.querySelectorAll('.orphan-item').forEach(el => {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('.item-cb, a')) return;
-      const cipher = allDecryptedCiphers.find(c => c.id === el.dataset.id);
-      if (cipher) openDetailDrawer(cipher);
-    });
-  });
+  container.onclick = async e => {
+    const letter = e.target.closest('[data-go]');
+    if (letter) return go(Number(letter.dataset.go));
+    const row = e.target.closest('.orphan-item');
+    if (!row || e.target.closest('input')) return;
+    if (e.target.closest('a')) { recordUse(row.dataset.id); return; }
+    const item = index.get(row.dataset.id);
+    const quick = e.target.closest('[data-copy]');
+    if (!quick) return openDetailDrawer(item);
+    if (!await requireAccess([item])) return;
+    await copyValue(item.decrypted[quick.dataset.copy], item.id);
+  };
+  list.onkeydown = event => {
+    if (!['ArrowUp','ArrowDown'].includes(event.key)) return;
+    const row = event.target.closest('.orphan-item');
+    if (!row) return;
+    event.preventDefault();
+    go(filtered.indexOf(index.get(row.dataset.id)) + (event.key === 'ArrowUp' ? -1 : 1), true);
+  };
+  paint();
+  update();
 }
 
-// ========================
-// RENDER: HEALTH
-// ========================
 function renderHealthView() {
   const container = $('#view-health');
   const health = healthResult;
+  const remaining = issueKeys();
+  const resolved = [...baselineIssues].filter(key => !remaining.has(key)).length;
+  const progress = `<p class="resolution">${L('本次会话已消除的问题','Issues cleared this session')} ${resolved}/${baselineIssues.size}
+    <progress max="${baselineIssues.size || 1}" value="${resolved}"></progress></p>`;
 
   if (health.issues.length === 0) {
-    container.innerHTML = `<div class="empty-state">${t('health.empty')}</div>`;
+    container.innerHTML = `${progress}<div class="empty-state">${t('health.empty')}</div>`;
     return;
   }
 
@@ -4090,6 +2914,7 @@ function renderHealthView() {
     <header class="entry-heading"><h1>${t('nav.health')}</h1>
       <span class="review-score">${t('health.score.label')} <strong>${health.score}</strong>/100</span>
     </header>
+    ${progress}
     ${filteredIssues.map((issue, i) => `
       <div class="health-issue-card" data-issue-id="${issue.id}" data-index="${i}">
         <button type="button" class="health-card-header" aria-expanded="false">
@@ -4102,12 +2927,12 @@ function renderHealthView() {
         </button>
         <div class="health-card-items">
           ${(issue.items || []).slice(0, 50).map(c => `
-            <button type="button" class="health-sub-item" data-id="${c.id}">
+            <button type="button" class="health-sub-item" data-id="${escAttr(c.id)}">
               <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(c.decrypted?.name || t('item.untitled'))}</span>
-              <span style="color:var(--text-muted);flex-shrink:0">${escHtml(c.decrypted?.username || '')}</span>
+              <span style="color:var(--text-muted);flex-shrink:0">${escHtml(c.decrypted.reprompt ? '' : c.decrypted?.username || '')}</span>
             </button>
           `).join('')}
-          ${(issue.items || []).length > 50 ? `<div class="health-sub-item" style="color:var(--text-muted)">${t('health.more')} (${issue.items.length - 50})</div>` : ''}
+          ${issue.items.length > 50 ? `<button type="button" class="health-sub-item" data-more>${t('health.more')} (${issue.items.length})</button>` : ''}
         </div>
       </div>
     `).join('')}
@@ -4117,6 +2942,12 @@ function renderHealthView() {
   container.querySelectorAll('.health-issue-card').forEach(card => {
     card.querySelector('.health-card-header').addEventListener('click', () => {
       card.querySelector('.health-card-header').setAttribute('aria-expanded', String(card.classList.toggle('expanded')));
+    });
+
+    card.querySelector('[data-more]')?.addEventListener('click', () => {
+      searchQuery = `health:${card.dataset.issueId} ${searchQuery}`.trim();
+      $('#global-search').value = searchQuery;
+      switchView('search');
     });
 
     // Click sub-item to open detail
@@ -4173,16 +3004,16 @@ function renderTrashView() {
       </div>
     </div>
     ${filteredTrash.map(item => {
-      const uri = item.decrypted?.uris?.filter(Boolean)?.[0] || '';
+      const uri = item.decrypted.reprompt ? '' : item.decrypted?.uris?.filter(Boolean)?.[0] || '';
       const checked = selectedItems.has(item.id) ? 'checked' : '';
       const deletedAt = item.raw?.DeletedDate ? new Date(item.raw.DeletedDate).toLocaleDateString(getLocale() === 'zh' ? 'zh-CN' : 'en-US') : '';
       return `
-        <div class="orphan-item selectable" data-id="${item.id}">
-          <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${item.id}" ${checked} />
+        <div class="orphan-item selectable" data-id="${escAttr(item.id)}">
+          <input type="checkbox" class="item-cb" aria-label="${escAttr(item.decrypted?.name || t('item.untitled'))}" data-id="${escAttr(item.id)}" ${checked} />
           <div class="item-info">
             <button type="button" class="entry-name item-name">${escHtml(item.decrypted?.name || t('item.untitled'))}</button>
             <div class="item-meta">
-              <span>${escHtml(item.decrypted?.username || '—')}</span>
+              <span>${escHtml(item.decrypted.reprompt ? '—' : item.decrypted?.username || '—')}</span>
               ${uri ? `<span>${linkUri(uri)}</span>` : `<span class="orphan-tag">${t('health.nourl')}</span>`}
               ${deletedAt ? `<span class="trash-date">${t('trash.deletedon')} ${deletedAt}</span>` : ''}
             </div>
@@ -4258,31 +3089,14 @@ function setupTrashBatchButtons() {
       t('trash.perma.confirm.title'),
       t('trash.perma.confirm.msg', ids.length),
       async () => {
-        try {
-          // Server-side first (pessimistic: confirm deletion before UI update)
-          for (let i = 0; i < ids.length; i += 100) {
-            await client.permanentDeleteBulk(ids.slice(i, i + 100));
-          }
-
-          // Only update UI after API success
-          const removed = new Set(ids);
-          allDecryptedTrash = allDecryptedTrash.filter(item => !removed.has(item.id));
-          updateSidebarBadges();
-          renderTrashView();
-          showToast(t('trash.perma.ok.count', ids.length), 'success');
-          selectedItems.clear();
-          updateTrashBatchBar();
-          await resyncVault();
-        } catch (err) {
-          showToast(`${t('trash.perma.fail')}: ${err.message}`, 'error');
-          resyncVault();
-        }
+        await runBatch('erase', ids);
       }
     );
   });
 }
 
 function showTrashRestoreModal() {
+  $('#move-title').textContent = t('trash.restore');
   const modal = $('#move-folder-modal');
   const list = $('#move-folder-list');
 
@@ -4292,13 +3106,13 @@ function showTrashRestoreModal() {
       <span>${t('trash.restore.none')}</span>
     </button>
     ${folderList.map(f => `
-      <button class="move-folder-option" data-folder-id="${f.id}">
+      <button class="move-folder-option" data-folder-id="${escAttr(f.id)}">
         <span>${escHtml(f.name)}</span>
       </button>
     `).join('')}
   `;
 
-  modal.style.display = 'flex';
+  modal.showModal();
 
   list.querySelectorAll('.move-folder-option').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -4306,37 +3120,9 @@ function showTrashRestoreModal() {
       const realFolderId = targetFolderId === '__none__' ? null : targetFolderId;
       const folderName = realFolderId ? folderMap[realFolderId] : t('item.no.folder');
 
-      modal.style.display = 'none';
+      modal.close();
       showConfirm(t('trash.restore'), t('trash.restore.confirm', ids.length, folderName), async () => {
-        try {
-          await client.restoreBulk(ids);
-          await client.bulkMoveCiphersToFolder(ids, realFolderId);
-          const idsSet = new Set(ids);
-
-          const restoredItems = allDecryptedTrash.filter(c => idsSet.has(c.id));
-          allDecryptedTrash = allDecryptedTrash.filter(c => !idsSet.has(c.id));
-          restoredItems.forEach(c => {
-            if (c.raw) {
-              c.raw.DeletedDate = null;
-              c.raw.FolderId = realFolderId;
-            }
-          });
-          allDecryptedCiphers = [...allDecryptedCiphers, ...restoredItems];
-          analysisResult = analyzeCiphers(allDecryptedCiphers);
-          healthResult = analyzeHealth(allDecryptedCiphers);
-          selectedItems.clear();
-          updateTrashBatchBar();
-          updateSidebarBadges();
-          renderFolderList();
-          renderTrashView();
-
-          showToast(t('trash.restore.to', ids.length, folderName), 'success');
-
-          resyncVault();
-        } catch (err) {
-          showToast(`${t('trash.restore.fail')}: ${err.message}`, 'error');
-          resyncVault();
-        }
+        await runBatch('restore', ids, { folderId: realFolderId, folderName });
       });
     });
   });
@@ -4345,442 +3131,188 @@ function showTrashRestoreModal() {
 // ========================
 // MERGE
 // ========================
-async function handleMerge(groups) {
-  // Lock guard: prevent concurrent merges
-  if (isMergeLocked) return;
+const historyEntries = [];
+function remember(kind, count, failed, retry) {
+  historyEntries.unshift({ kind, count, failed, retry, time: new Date().toLocaleTimeString() });
+  historyEntries.length = Math.min(historyEntries.length, 30);
+}
 
-  // === Collect exact groups (radio-selected) ===
-  const exactSelectedGroups = [];
-  $$('.group-select:checked').forEach(cb => {
-    const gi = parseInt(cb.dataset.gi);
-    const group = groups[gi];
-    const keepIndex = group.selectedKeepIndex || 0;
-    exactSelectedGroups.push({ ...group, keepItem: group.items[keepIndex] });
+function operationName(kind) {
+  return { trash: t('batch.delete.title'), erase: t('trash.perma.confirm.title'), move: t('folder.move'),
+    restore: t('trash.restore'), merge: t('dup.merge.btn'), urls: L('修改网址','Edit URLs') }[kind];
+}
+
+async function showHistory() {
+  const html = historyEntries.map((entry, i) => `<section><strong>${escHtml(entry.time)} · ${operationName(entry.kind)}</strong>
+    <p>${L('成功','Succeeded')} ${entry.count} · ${L('失败','Failed')} ${entry.failed.length}</p>
+    ${entry.failed.map(f => `<p>${escHtml(f.label)} · ${escHtml(f.reason)}</p>`).join('')}
+    ${entry.retry ? `<button type="button" class="btn-outline" data-retry="${i}">${L('重试失败项','Retry failed items')}</button>` : ''}</section>`).join('');
+  await promptDialog(L('本次会话记录','Session history'), html || L('暂无记录','No operations'), t('modal.confirm'), (form, dialog) => {
+    for (const btn of form.querySelectorAll('[data-retry]')) btn.onclick = () => {
+      const entry = historyEntries[btn.dataset.retry];
+      dialog.close();
+      entry.retry?.();
+    };
   });
+}
 
-  // === Collect same-site multi-select items ===
-  // Group checked items by their parent group, then by username
-  const siteCheckedMap = new Map(); // gi -> [item IDs]
-  $$('.site-item-cb:checked').forEach(cb => {
-    const gi = parseInt(cb.dataset.gi);
-    const id = cb.dataset.id;
-    if (!siteCheckedMap.has(gi)) siteCheckedMap.set(gi, []);
-    siteCheckedMap.get(gi).push(id);
-  });
-
-  // Build site merge groups: for each gi, group checked items by username
-  const siteMergeGroups = [];
-  for (const [gi, checkedIds] of siteCheckedMap) {
-    const group = groups[gi];
-    const checkedItems = group.items.filter(i => checkedIds.includes(i.id));
-    if (checkedItems.length < 2) continue; // Need at least 2 items to merge
-
-    // Group by username: only merge items with same username
-    const byUser = new Map();
-    for (const item of checkedItems) {
-      const user = (item.decrypted?.username || '').toLowerCase();
-      if (!byUser.has(user)) byUser.set(user, []);
-      byUser.get(user).push(item);
-    }
-
-    // For each username sub-group with 2+ items: create a merge group
-    for (const [username, items] of byUser) {
-      if (items.length < 2) continue; // Single item for this username, skip
-
-      // sortByQuality puts best item first
-      const sorted = [...items].sort((a, b) => {
-        const aP = a.raw?.Login?.Fido2Credentials?.length || 0;
-        const bP = b.raw?.Login?.Fido2Credentials?.length || 0;
-        if (aP !== bP) return bP - aP;
-        const aT = a.decrypted?.totp ? 1 : 0;
-        const bT = b.decrypted?.totp ? 1 : 0;
-        if (aT !== bT) return bT - aT;
-        const aF = a.decrypted?.fields?.length || 0;
-        const bF = b.decrypted?.fields?.length || 0;
-        if (aF !== bF) return bF - aF;
-        const aN = a.decrypted?.notes?.length || 0;
-        const bN = b.decrypted?.notes?.length || 0;
-        if (aN !== bN) return bN - aN;
-        return new Date(b.raw?.RevisionDate || 0) - new Date(a.raw?.RevisionDate || 0);
-      });
-
-      // Safety guard: skip sub-groups where passwords differ (ignore empty = passkey-only)
-      const nonEmptyPasswords = new Set(sorted.map(i => i.decrypted?.password || '').filter(p => p !== ''));
-      if (nonEmptyPasswords.size > 1) {
-        showToast(`${username || '—'} @ ${group.matchKey}: ${t('merge.same.site.password.diff')}`, 'warning');
-        continue;
-      }
-
-      // Safety guard: skip sub-groups where passkeys differ (decrypt before comparing)
-      const itemsWithPk = sorted.filter(i => {
-        const fido = i.raw?.Login?.Fido2Credentials || i.raw?._original?.Login?.Fido2Credentials || [];
-        return fido.length > 0;
-      });
-      if (itemsWithPk.length > 0) {
-        const decryptedPkIds = [];
-        for (const item of itemsWithPk) {
-          const fido = item.raw?.Login?.Fido2Credentials || item.raw?._original?.Login?.Fido2Credentials || [];
-          const ids = [];
-          for (const f of fido) {
-            const encId = f.CredentialId || f.credentialId || '';
-            try {
-              const plainId = encId ? await decryptToString(encId, symmetricKey) : '';
-              ids.push(plainId);
-            } catch { ids.push(encId); } // fallback to encrypted string
-          }
-          decryptedPkIds.push(ids.sort().join('|'));
-        }
-        if (new Set(decryptedPkIds).size > 1) {
-          showToast(`${username || '—'} @ ${group.matchKey}: ${t('merge.same.site.passkey.diff')}`, 'warning');
-          continue;
-        }
-      }
-
-      siteMergeGroups.push({
-        type: 'same_site',
-        label: `${t('merge.same.site.label')}: ${username || '—'} @ ${group.matchKey}`,
-        items: sorted,
-        keepItem: sorted[0],
-        pureDelete: false,
-        needsMerge: true,
-      });
-    }
-  }
-
-  // Notify if same-site items were selected but couldn't be grouped for merge
-  if (siteCheckedMap.size > 0 && siteMergeGroups.length === 0) {
-    showToast(`${t('merge.same.site.username.diff')}`, 'warning');
-  }
-
-  const allGroups = [...exactSelectedGroups, ...siteMergeGroups];
-  if (allGroups.length === 0) {
-    showToast(t('dup.merge.select.hint'), 'warning');
+async function submitBatch(kind, ids, opts) {
+  const set = new Set(ids);
+  if (kind === 'urls') {
+    const item = allDecryptedCiphers.find(i => i.id === ids[0]);
+    const draft = changedUrls(item, opts.from, opts.to, opts.match);
+    if (!draft) throw new Error(L('网址已改变','URL changed'));
+    await writeItem(item, draft);
     return;
   }
-
-  // Build confirm message
-  const pureDeleteCount = allGroups.filter(g => g.pureDelete).length;
-  const mergeCount = allGroups.filter(g => g.needsMerge).length;
-  const deleteCount = allGroups.reduce((sum, g) => sum + g.items.length - 1, 0);
-
-  let confirmMsg = `${t('merge.confirm.process', allGroups.length)}\n`;
-  if (exactSelectedGroups.length > 0) confirmMsg += `${t('merge.confirm.exact', exactSelectedGroups.length)}\n`;
-  if (siteMergeGroups.length > 0) confirmMsg += `${t('merge.confirm.same.site', siteMergeGroups.length)}\n`;
-  if (pureDeleteCount > 0) confirmMsg += `${t('merge.confirm.pure.delete', pureDeleteCount)}\n`;
-  if (mergeCount > 0) confirmMsg += `${t('merge.confirm.needs.merge', mergeCount)}\n`;
-  confirmMsg += t('merge.confirm.delete.count', deleteCount);
-
-  showConfirm(
-    t('merge.confirm.smart.title'),
-    confirmMsg,
-    async () => {
-      const mergeBtn = $('#merge-btn');
-      isMergeLocked = true;
-      mergeBtn.disabled = true;
-      mergeBtn.textContent = t('merge.merging');
-      updateMergeLockUI(true);
-
-      // Show progress overlay
-      showMergeProgress();
-
-      const failures = []; // [{label, reason}]
-      let successGroups = 0;
-      let successDeletes = 0;
-
-      try {
-        const operations = buildMergeOperations(allGroups);
-        const totalSteps = (operations.toCreate?.length || 0) + (operations.toDelete.length > 0 ? 1 : 0);
-        let completedSteps = 0;
-
-        // Engine-level errors
-        if (operations.errors && operations.errors.length > 0) {
-          for (const e of operations.errors) {
-            failures.push({ label: e.groupLabel, reason: e.reason });
-          }
-        }
-
-        // === Path B: Create new merged items (normal + passkey) ===
-        const createdIds = []; // Track successfully created item IDs
-        const failedCreateGroupLabels = new Set();
-        for (let idx = 0; idx < (operations.toCreate?.length || 0); idx++) {
-          const op = operations.toCreate[idx];
-          completedSteps++;
-          const pct = Math.round((completedSteps / totalSteps) * 100);
-          const label = op.isPasskeyMerge ? t('merge.passkey.label') : t('merge.create.label');
-          updateMergeProgress(pct, `${label} ${idx + 1}/${operations.toCreate.length}...`);
-
-          try {
-            // Use passkey-specific payload builder for passkey merges
-            const payload = op.isPasskeyMerge
-              ? await buildPasskeyMergePayload(op, isDemoMode, symmetricKey)
-              : await buildCipherCreatePayload(op, isDemoMode, symmetricKey);
-            console.log(`[Merge] ${op.isPasskeyMerge ? 'Passkey' : 'Path B'} createCipher:`, op.groupLabel);
-            const result = await client.createCipher(payload);
-            const newId = result.id || result.Id;
-            if (!newId) throw new Error(t('merge.create.no.id'));
-            createdIds.push(newId);
-            successGroups++;
-          } catch (err) {
-            console.error(`[Merge] createCipher failed for ${op.groupLabel}:`, err);
-            failedCreateGroupLabels.add(op.groupLabel);
-            failures.push({
-              label: op.groupLabel,
-              reason: `${op.isPasskeyMerge ? `${t('merge.passkey.label')} ` : ''}${t('merge.create.fail')}: ${err.message}`,
-            });
-          }
-        }
-
-        // === Delete: only items from successful create groups ===
-        // For failed creates: DO NOT delete original items (they're still needed)
-        let safeToDelete = operations.toDelete;
-        if (failedCreateGroupLabels.size > 0) {
-          // Remove IDs belonging to failed-create groups from deletion list
-          const failedGroupItems = new Set();
-          for (const group of allGroups) {
-            if (failedCreateGroupLabels.has(group.label)) {
-              for (const item of group.items) failedGroupItems.add(item.id);
-            }
-          }
-          safeToDelete = safeToDelete.filter(id => !failedGroupItems.has(id));
-        }
-        if (safeToDelete.length > 0) {
-          updateMergeProgress(95, t('merge.cleanup', safeToDelete.length));
-          try {
-            for (let i = 0; i < safeToDelete.length; i += 100) {
-              await client.softDeleteBulk(safeToDelete.slice(i, i + 100));
-            }
-            successDeletes = safeToDelete.length;
-          } catch (err) {
-            console.error('[Merge] softDeleteBulk failed:', err);
-            failures.push({ label: t('merge.batch.delete'), reason: `${t('merge.delete.fail')}: ${err.message}` });
-          }
-        }
-
-        // Count pure-delete groups as successes
-        if (successDeletes === safeToDelete.length) {
-          successGroups += operations.pureDeleteGroups.filter(ids => ids.every(id => safeToDelete.includes(id))).length;
-        }
-
-        updateMergeProgress(100, t('merge.done'));
-        hideMergeProgress();
-
-        // Show report
-        showMergeReport(successGroups, successDeletes, failures);
-
-        mergeBtn.textContent = t('dup.merge.single.done');
-        mergeBtn.className = 'merge-btn success';
-        setTimeout(() => resyncVault(), 1500);
-      } catch (err) {
-        console.error('Merge error:', err);
-        hideMergeProgress();
-        showToast(`${t('merge.fail')}: ${err.message}`, 'error');
-        mergeBtn.textContent = t('dup.merge.btn');
-        mergeBtn.className = 'merge-btn';
-      } finally {
-        mergeBtn.disabled = false;
-        isMergeLocked = false;
-        updateMergeLockUI(false);
+  if (kind === 'trash') {
+    await client.softDeleteBulk(ids);
+    if (isDemoMode) moveItemsToTrash(set);
+  } else if (kind === 'erase') {
+    await client.permanentDeleteBulk(ids);
+    if (isDemoMode) allDecryptedTrash = allDecryptedTrash.filter(item => !set.has(item.id));
+  } else {
+    if (kind === 'restore') {
+      await client.restoreBulk(ids);
+      if (isDemoMode) {
+        const restored = allDecryptedTrash.filter(item => set.has(item.id));
+        allDecryptedTrash = allDecryptedTrash.filter(item => !set.has(item.id));
+        for (const item of restored) item.raw.DeletedDate = null;
+        allDecryptedCiphers.push(...restored);
       }
     }
-  );
-}
-
-/**
- * Update UI for all merge buttons based on lock state
- */
-function updateMergeLockUI(locked) {
-  document.querySelectorAll('.single-merge-btn').forEach(btn => {
-    btn.disabled = locked;
-    if (locked) btn.classList.add('locked');
-    else btn.classList.remove('locked');
-  });
-  const mergeBtn = $('#merge-btn');
-  if (mergeBtn) mergeBtn.disabled = locked;
-}
-
-/**
- * Build a POST /ciphers payload from plaintext merged data.
- * Encrypts all fields using the symmetric key.
- * Follows the official Bitwarden CipherRequest model (camelCase).
- */
-/**
- * Handle single card merge — merge one exact group
- */
-async function handleSingleMerge(groups, gi, btnEl) {
-  if (isMergeLocked) return;
-
-  const group = groups[gi];
-  if (!group) return;
-
-  // === For same-site groups: filter to only checked items ===
-  let mergeItems = group.items;
-  if (group.type === 'same_site') {
-    const checkedIds = new Set();
-    document.querySelectorAll(`.site-item-cb[data-gi="${gi}"]:checked`).forEach(cb => {
-      checkedIds.add(cb.dataset.id);
-    });
-    if (checkedIds.size > 0) {
-      mergeItems = group.items.filter(i => checkedIds.has(i.id));
-    }
-    if (mergeItems.length < 2) {
-      showToast(t('merge.single.need.two'), 'warning');
-      return;
-    }
-  }
-
-  // === Safety guard: block merging items with different usernames ===
-  if (group.type === 'same_site') {
-    const usernames = new Set(mergeItems.map(i => (i.decrypted?.username || '').toLowerCase()));
-    if (usernames.size > 1) {
-      showToast(t('merge.single.username.diff'), 'warning');
-      return;
-    }
-    // Same username but different passwords → warn and block (ignore empty = passkey-only)
-    const nonEmptyPasswords = new Set(mergeItems.map(i => i.decrypted?.password || '').filter(p => p !== ''));
-    if (nonEmptyPasswords.size > 1) {
-      showToast(`${t('merge.same.site.password.diff')}`, 'warning');
-      return;
-    }
-  }
-
-  // === Safety guard: block merging items with different passkeys (decrypt to compare) ===
-  const itemsWithPasskeys = mergeItems.filter(i => {
-    const fido = i.raw?.Login?.Fido2Credentials || i.raw?._original?.Login?.Fido2Credentials || [];
-    return fido.length > 0;
-  });
-  if (itemsWithPasskeys.length > 0) {
-    const decryptedPasskeyIds = [];
-    for (const item of itemsWithPasskeys) {
-      const fido = item.raw?.Login?.Fido2Credentials || item.raw?._original?.Login?.Fido2Credentials || [];
-      const ids = [];
-      for (const f of fido) {
-        const encId = f.CredentialId || f.credentialId || '';
-        try {
-          const plainId = encId ? await decryptToString(encId, symmetricKey) : '';
-          ids.push(plainId);
-        } catch { ids.push(encId); }
+    try { await client.bulkMoveCiphersToFolder(ids, opts.folderId); }
+    catch (error) {
+      if (kind === 'restore') {
+        throw Object.assign(new Error(L('已恢复，但移动失败','Restored but move failed')), { stage:'move' });
       }
-      decryptedPasskeyIds.push(ids.sort().join('|'));
+      throw error;
     }
-    if (new Set(decryptedPasskeyIds).size > 1) {
-      showToast(`${t('merge.same.site.passkey.diff')}`, 'warning');
-      return;
-    }
+    if (isDemoMode) for (const item of allDecryptedCiphers) if (set.has(item.id)) item.raw.FolderId = opts.folderId;
   }
+}
 
-  // Use only checked items for merge, with best item first
-  const sortedMergeItems = [...mergeItems].sort((a, b) => {
-    const aP = a.raw?.Login?.Fido2Credentials?.length || 0;
-    const bP = b.raw?.Login?.Fido2Credentials?.length || 0;
-    if (aP !== bP) return bP - aP;
-    const aT = a.decrypted?.totp ? 1 : 0;
-    const bT = b.decrypted?.totp ? 1 : 0;
-    if (aT !== bT) return bT - aT;
-    const aF = a.decrypted?.fields?.length || 0;
-    const bF = b.decrypted?.fields?.length || 0;
-    if (aF !== bF) return bF - aF;
-    const aN = a.decrypted?.notes?.length || 0;
-    const bN = b.decrypted?.notes?.length || 0;
-    if (aN !== bN) return bN - aN;
-    return new Date(b.raw?.RevisionDate || 0) - new Date(a.raw?.RevisionDate || 0);
-  });
-  const mergeGroup = { ...group, items: sortedMergeItems, keepItem: sortedMergeItems[0] };
-
-  // Lock immediately
+async function runBatch(kind, ids, opts = {}) {
+  if (isMergeLocked || saving || !ids.length) return false;
+  const pool = ['erase','restore'].includes(kind) ? allDecryptedTrash : allDecryptedCiphers;
+  const index = new Map(pool.map(i => [i.id, i]));
+  const items = [...new Set(ids)].map(id => index.get(id)).filter(Boolean);
+  if (items.length !== ids.length) {
+    showToast(t('batch.changed'),'warning');
+    return false;
+  }
+  if (!await requireAccess(items)) return false;
+  if ((ids.length > 1 || kind === 'erase' || kind === 'urls') && !await offerBackup()) return false;
   isMergeLocked = true;
-  updateMergeLockUI(true);
-  btnEl.disabled = true;
-  btnEl.textContent = t('dup.merge.single.ing');
-  btnEl.classList.add('merging');
-
+  showMergeProgress(operationName(kind));
   try {
-    const operations = buildMergeOperations([mergeGroup]);
-
-    // === DEBUG ===
-    console.group('[SingleMerge] buildMergeOperations result');
-    console.log('toCreate count:', operations.toCreate?.length || 0);
-    console.log('toDelete count:', operations.toDelete.length);
-    console.log('errors:', operations.errors);
-    console.groupEnd();
-
-    if (operations.errors && operations.errors.length > 0) {
-      operations.errors.forEach(e => {
-        showToast(`${e.groupLabel}: ${e.reason}`, 'warning');
-      });
-    }
-
-    if (!operations.toCreate.length && !operations.toDelete.length) {
-      btnEl.textContent = t('dup.merge.single');
-      btnEl.classList.remove('merging');
-      return;
-    }
-
-    // === Create merged items (normal + passkey) ===
-    let createSuccess = true;
-    for (const op of (operations.toCreate || [])) {
+    if (!isDemoMode && kind !== 'urls') {
       try {
-        // Use passkey-specific payload builder for passkey merges
-        const payload = op.isPasskeyMerge
-          ? await buildPasskeyMergePayload(op, isDemoMode, symmetricKey)
-          : await buildCipherCreatePayload(op, isDemoMode, symmetricKey);
-        console.log(`[SingleMerge] ${op.isPasskeyMerge ? 'Passkey' : 'Path B'} createCipher:`, op.groupLabel);
-        const result = await client.createCipher(payload);
-        const newId = result.id || result.Id;
-        if (!newId) throw new Error(t('merge.create.no.id'));
-        console.log('[SingleMerge] createCipher SUCCESS, new id:', newId);
-      } catch (err) {
-        console.error('[SingleMerge] createCipher failed:', err);
-        createSuccess = false;
-        showToast(`${op.isPasskeyMerge ? `${t('merge.passkey.label')} ` : ''}${t('merge.create.fail')}: ${err.message}`, 'error');
+        checkBatchSnapshot(items, await client.sync(), ['erase','restore'].includes(kind));
+      } catch (error) {
+        remember(kind, 0, [{ label:operationName(kind), reason:error.message }], null);
+        showToast(error.message,'error');
+        return false;
       }
     }
-
-    // === Delete: only if create succeeded ===
-    let safeToDelete = operations.toDelete;
-    if (!createSuccess && (operations.toCreate?.length || 0) > 0) {
-      // Create failed — do NOT delete originals
-      safeToDelete = [];
-      showToast(t('merge.single.create.failed.keep'), 'error');
-    }
-    if (safeToDelete.length > 0) {
-      for (let i = 0; i < safeToDelete.length; i += 100) {
-        await client.softDeleteBulk(safeToDelete.slice(i, i + 100));
+    const result = await runChunks(ids, chunk => submitBatch(kind, chunk, opts),
+      (done,total) => updateMergeProgress(Math.round(100*done/total), operationName(kind)), kind === 'urls' ? 1 : 100);
+    const failed = result.failed.flatMap(f => f.ids.map(id => ({
+      id, label: index.get(id).decrypted.name || id, reason: f.reason, stage: f.stage, revision: index.get(id).raw.RevisionDate,
+    })));
+    await resyncVault();
+    const nextStep = failed.filter(f => f.stage === 'move');
+    const retry = async () => {
+      if (!await resyncVault()) return;
+      let offered = false;
+      const steps = [kind, ...(nextStep.length ? ['move'] : [])];
+      for (const step of steps) {
+        const current = ['erase','restore'].includes(step) ? allDecryptedTrash : allDecryptedCiphers;
+        const pending = failed.filter(f => (f.stage || kind) === step &&
+          current.some(c => c.id === f.id && c.raw.RevisionDate === f.revision));
+        if (!pending.length) continue;
+        offered = true;
+        const warning = step === 'erase' ? t('trash.perma.confirm.msg', pending.length) : opts.folderName || '';
+        const ok = await promptDialog(operationName(step), `<p>${escHtml(warning)}</p><p>${pending.map(f => escHtml(f.label)).join(', ')}</p>`,
+          t('modal.confirm'),null,true);
+        if (ok) await runBatch(step, pending.map(f => f.id), opts);
       }
-    }
-
-    // Optimistic UI update
-    const deleteSet = new Set(safeToDelete);
-    moveItemsToTrash(deleteSet);
-    analysisResult = analyzeCiphers(allDecryptedCiphers);
-    healthResult = analyzeHealth(allDecryptedCiphers);
-    updateSidebarBadges();
-    renderFolderList();
-    switchView(currentView);
-
-    if (createSuccess) {
-      showToast(`${escHtml(group.label)} ${t('merge.ok')}`, 'success');
-    } else {
-      showToast(`${escHtml(group.label)} ${t('merge.fail')}`, 'warning');
-    }
-
-    // Background resync for real mode consistency
-    if (!isDemoMode) {
-      setTimeout(() => resyncVault(), 1500);
-    }
-  } catch (err) {
-    console.error('[SingleMerge] error:', err);
-    showToast(`${t('merge.fail')}: ${err.message}`, 'error');
-    btnEl.textContent = t('dup.merge.single');
-    btnEl.classList.remove('merging');
-  } finally {
-    isMergeLocked = false;
-    updateMergeLockUI(false);
-  }
+      if (!offered) showToast(t('batch.changed'),'warning');
+    };
+    for (const failure of nextStep) failure.revision = allDecryptedCiphers.find(i => i.id === failure.id)?.raw.RevisionDate;
+    remember(kind, result.done.length, failed, failed.length ? retry : null);
+    const summary = `${operationName(kind)} · ${result.done.length}/${ids.length}`;
+    showToast(failed.length ? summary + ' · ' + failed[0].reason : summary, failed.length ? 'error' : 'success');
+    return !failed.length;
+  } finally { isMergeLocked = false; hideMergeProgress(); }
 }
 
-// ========================
-// UTILS
-// ========================
+async function handleMerge(groups, single) {
+  if (isMergeLocked || saving) return;
+  const selection = [];
+  groups.forEach((group, index) => {
+    if (Number.isInteger(single) && index !== single) return;
+    if (group.type === 'exact') {
+      if (single !== undefined || $(`.group-select[data-gi="${index}"]:checked`)) selection.push(group);
+    } else {
+      const ids = new Set([...$$(`.site-item-cb[data-gi="${index}"]:checked`)].map(cb => cb.dataset.id));
+      const items = group.items.filter(i => ids.has(i.id));
+      const keepId = $(`.site-keep[name="site-${index}"]:checked`)?.dataset.id;
+      if (items.length) selection.push({ ...group, items, selectedKeepIndex: items.findIndex(i=>i.id===keepId) });
+    }
+  });
+  if (!selection.length || selection.some(g => g.items.length < 2)) {
+    return showToast(L('每组至少选择两条记录','Select at least two items in each group'), 'warning');
+  }
+  if (!await requireAccess(selection.flatMap(g => g.items))) return;
+  const { plans, errors } = planMerge(selection);
+  if (errors.length) return showMergeReport(0, 0, errors);
+  const total = plans.reduce((n,p) => n + p.remove.length, 0);
+  const fields = { name: t('edit.label.name'), notes: t('detail.notes'), folderId: t('edit.label.folder'), uris: 'URI', fields: t('detail.section.fields') };
+  const label = item => escHtml((item.decrypted.name || '—') + ' · ' + item.id);
+  const html = plans.map((plan,i) => `<section><strong>${t('dup.keep')} · ${label(plan.keep)}</strong>
+    ${plan.remove.map(item => `<p>${t('dup.remove')} · ${label(item)}</p>`).join('')}
+    ${!plan.draft ? '' : `<p>${escHtml(plan.differences.join(' · '))}</p>
+    ${Object.entries(fields).map(([key,title]) => `<label>${title}<select name="${i}-${key}">
+    <option value="">${['name','folderId'].includes(key) ? t('dup.keep') : L('合并全部','Combine all')}</option>
+    ${plan.items.map((item,j) => `<option value="${j}">${label(item)} · ${escHtml(fieldPreview(item,key))}</option>`).join('')}</select></label>`).join('')}`}
+    </section>`).join('');
+  const decision = await promptDialog(L('确认合并','Review merge'),
+    `<p>${L('原地更新','Update in place')} ${plans.filter(p => p.draft).length} · ${L('移入回收站','Move to trash')} ${total}</p>${html}`, t('modal.confirm'), null, true);
+  if (!decision || !await offerBackup()) return;
+  isMergeLocked = true;
+  showMergeProgress();
+  try {
+    for (const [i,plan] of plans.entries()) {
+      if (!plan.draft) continue;
+      const choices = Object.fromEntries(Object.keys(fields).map(key => [key, decision.get(`${i}-${key}`)]));
+      plan.draft = selectFields(plan, choices);
+    }
+    const { succeeded, deleted, failures } = await executeMerges(plans, {
+      check:item => isDemoMode ? null : client.assertCurrent(item),
+      write:(item,draft) => writeItem(item, draft, true),
+      trash:ids => submitBatch('trash', ids, {}),
+      progress:(done,total) => updateMergeProgress(Math.round(done*100/total), t('dup.merge.btn')),
+    });
+    remember('merge', succeeded, failures, failures.length ? async () => {
+      if (!await resyncVault()) return;
+      const retryGroups = resumeMerges(failures, allDecryptedCiphers);
+      if (!retryGroups.length) return showToast(L('条目已变化，请重新核对','Items changed. Review duplicates again.'),'warning');
+      await handleMerge(retryGroups, 'retry');
+    } : null);
+    await resyncVault();
+    showMergeReport(succeeded, deleted, failures);
+  } finally { isMergeLocked = false; hideMergeProgress(); }
+}
+
+function fieldPreview(item, field) {
+  const d = item.decrypted;
+  if (field === 'fields') return (d.fields || []).map(f => f.name).join(', ');
+  if (field === 'uris') return (d.uris || []).join(', ');
+  if (field === 'folderId') return folderMap[item.raw.FolderId] || t('item.no.folder');
+  return d[field] || '—';
+}
+
 function escHtml(str) {
   if (!str) return '';
   const div = document.createElement('div');
@@ -4796,8 +3328,8 @@ function linkUri(uri) {
   if (!uri) return '';
   const escaped = escHtml(uri);
   // Only linkify http/https URLs
-  if (/^https?:\/\//i.test(uri)) {
-    return `<a href="${escAttr(uri)}" target="_blank" rel="noopener noreferrer" class="uri-link" onclick="event.stopPropagation()">${escaped}</a>`;
+  if (site(uri)) {
+    return `<a href="${escAttr(uri)}" target="_blank" rel="noopener noreferrer" class="uri-link">${escaped}</a>`;
   }
   return escaped;
 }
@@ -4849,34 +3381,21 @@ function setupCredFileImport() {
 }
 
 async function handleCredFile(file) {
+  if (loginInProgress || currentAuthMode !== 'credfile') return;
+  loginInProgress = true;
   setLoginState('loading', t('credfile.login.decrypting'));
 
   try {
     const buffer = await file.arrayBuffer();
     const creds = await decryptCredentials(buffer, $('#cred-import-password').value);
 
-    // Fill in the API Key fields
-    if (creds.clientId) $('#client-id').value = creds.clientId;
-    if (creds.clientSecret) $('#client-secret').value = creds.clientSecret;
-    if (creds.email) $('#api-email').value = creds.email;
-    if (creds.password) $('#api-password').value = creds.password;
-    setServerSelection(creds.serverUrl || '');
-
-    // Switch to API Key mode visually
-    currentAuthMode = 'apikey';
-    $$('.auth-tab').forEach(t => t.classList.remove('active'));
-    $(`.auth-tab[data-mode="apikey"]`).classList.add('active');
-    $$('.auth-panel').forEach(p => p.classList.remove('active'));
-    $('#auth-apikey').classList.add('active');
-
-    setLoginState('loading', t('credfile.login.autologin'));
-
-    // Auto-login
-    await handleApiKeyLogin();
+    if (creds.kind || ![creds.clientId, creds.clientSecret, creds.email, creds.password].every(v => typeof v === 'string' && !!v) ||
+        (creds.serverUrl != null && typeof creds.serverUrl !== 'string')) throw new Error('Invalid credentials');
+    await signIn({ ...creds, serverUrl: normalizeServerUrl(creds.serverUrl || '') });
   } catch (err) {
-    console.error('Credential file decrypt error:', err);
     setLoginState('error', t(err.message === 'legacy_credential_file' ? 'credfile.legacy' : 'credfile.login.invalid'));
   } finally {
+    loginInProgress = false;
     $('#cred-import-password').value = '';
     $('#cred-file-input').value = '';
   }
@@ -4934,25 +3453,9 @@ function renderCredFileView() {
     </div>
   `;
 
-  // Pre-fill with current session data if available
-  const curClientId = $('#client-id')?.value;
-  const curSecret = $('#client-secret')?.value;
-  const curEmail = $('#api-email')?.value;
-  const curPassword = $('#api-password')?.value;
-  let curServer = '';
-  try {
-    curServer = getSelectedServerUrl('server-url', 'selfhost-url', { allowBlank: true });
-  } catch {
-    curServer = $('#selfhost-url')?.value.trim() || $('#server-url')?.value || '';
-  }
-
   setupServerSelector('cred-server', 'cred-selfhost-url');
-
-  if (curClientId) $('#cred-client-id').value = curClientId;
-  if (curSecret) $('#cred-client-secret').value = curSecret;
-  if (curEmail) $('#cred-email').value = curEmail;
-  if (curPassword) $('#cred-password').value = curPassword;
-  setServerSelection(curServer, 'cred-server', 'cred-selfhost-url');
+  $('#cred-email').value = authentication?.email || '';
+  setServerSelection(client?.serverUrl || '', 'cred-server', 'cred-selfhost-url');
 
   // Generate button
   $('#generate-credfile-btn').addEventListener('click', async () => {
@@ -4985,14 +3488,371 @@ function renderCredFileView() {
         return;
       }
       const encrypted = await encryptCredentials(data, filePassword);
+      $('#cred-client-secret').value = $('#cred-password').value = '';
       $('#cred-export-password').value = '';
       $('#cred-export-confirm').value = '';
       const blob = new Blob([encrypted], { type: 'text/plain;charset=utf-8' });
       saveAs(blob, `vault-manager-${new Date().toISOString().slice(0, 10)}.bwcred`);
       showToast(t('credfile.ok'), 'success');
     } catch (err) {
-      console.error('Encrypt error:', err);
       showToast(`${t('credfile.encrypt.fail')}: ${err.message}`, 'error');
     }
   });
+}
+
+function recordUse(id) {
+  activity?.record(id).catch(() => showToast(L('未能保存使用时间','Could not save activity'),'warning'));
+}
+
+async function copyValue(value, id) {
+  try {
+    if (!value) throw new Error();
+    await navigator.clipboard.writeText(value);
+    if (id) recordUse(id);
+    showToast(t('drawer.copied'), 'success');
+  } catch { showToast(t('drawer.copy.fail'), 'error'); }
+}
+
+function startOtp(secret, id) {
+  const output = $('#otp-code'), remaining = $('#otp-time'), button = $('#otp-copy');
+  let timer;
+  const tick = async () => {
+    try {
+      const result = await totp(secret);
+      if (!output.isConnected) return;
+      output.textContent = result.code;
+      remaining.textContent = result.remaining + 's';
+      button.disabled = false;
+      timer = setTimeout(tick, 1010 - Date.now()%1000);
+    } catch {
+      output.textContent = L('不支持的密钥格式','Unsupported OTP format');
+      button.disabled = true;
+    }
+  };
+  button.onclick = async () => copyValue((await totp(secret)).code, id);
+  stopClock = () => { clearTimeout(timer); stopClock = () => {}; };
+  tick();
+}
+
+async function passwordGenerator(target) {
+  const data = await promptDialog(L('密码生成器','Password generator'), `
+    <label>${L('模式','Mode')}<select name="mode"><option value="random">${L('随机字符','Random')}</option>
+    <option value="words">${L('易记短语','Passphrase')}</option></select></label>
+    <label><span id="length-label">${L('字符数','Length')}</span><input type="number" min="8" max="128" value="24" name="size" required></label>
+    <div class="generator-options">${['a–z','A–Z','0–9','!@#'].map((s,i) => `<label><input type="checkbox" name="sets" value="${i}" checked>${s}</label>`).join('')}</div>
+    <input readonly name="generated" aria-label="${t('detail.password')}">
+    <button type="button" class="btn-outline" id="regenerate">${L('重新生成','Regenerate')}</button>`,
+    target ? L('填入密码','Use password') : t('drawer.copy'), form => {
+      const { mode, size, generated } = form.elements;
+      const refresh = () => {
+        try {
+          generated.value = generatePassword(Number(size.value), new FormData(form).getAll('sets').map(Number), mode.value === 'words');
+        } catch { generated.value = ''; }
+        form.querySelector('[value="ok"]').disabled = !generated.value;
+      };
+      mode.onchange = () => {
+        const words = mode.value === 'words';
+        form.querySelector('.generator-options').hidden = words;
+        form.querySelector('#length-label').textContent = words ? L('单词数','Words') : L('字符数','Length');
+        size.max = words ? 24 : 128;
+        size.value = words ? 12 : 24;
+        refresh();
+      };
+      form.oninput = refresh;
+      form.querySelector('#regenerate').onclick = refresh;
+      refresh();
+    });
+  if (!data) return;
+  if (!target) return copyValue(data.get('generated'));
+  target.value = data.get('generated');
+  target.dispatchEvent(new Event('input',{ bubbles:true }));
+}
+
+function quickActions(item) {
+  const d = item.decrypted;
+  if (d.error) return '';
+  const button = (key,label,path) => `<button type="button" class="row-action" data-copy="${key}" title="${label}" aria-label="${label}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="${path}"/></svg></button>`;
+  return `<div class="row-tools">
+    ${d.username ? button('username',L('复制用户名','Copy username'),'M4 21v-2a7 7 0 0 1 14 0v2 M15 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z') : ''}
+    ${d.password ? button('password',L('复制密码','Copy password'),'M13 10a5 5 0 1 0-2-2L3 16v5h5v-3h3v-3Z') : ''}
+  </div>`;
+}
+
+function siteIcon(item) {
+  if (!icons || isDemoMode || item.decrypted.reprompt || item.decrypted.error) return '';
+  const url = site(item.decrypted.uris?.[0],true);
+  if (url?.protocol !== 'https:') return '';
+  return `<img width="20" height="20" loading="lazy" alt="" crossorigin="anonymous" referrerpolicy="no-referrer" src="${escAttr(url.origin)}/favicon.ico">`;
+}
+
+async function offerBackup(optional = true) {
+  if (isDemoMode) return true;
+  const choice = await promptDialog(L('加密备份','Encrypted backup'), `
+    <p>${L('备份所有个人条目和回收站，不含附件文件。使用独立口令，至少 12 位。','Personal items and trash, excluding attachment files. Use a separate password of at least 12 characters.')}</p>
+    <input type="password" name="key" minlength="12" required autocomplete="new-password" aria-label="${t('credfile.password')}" placeholder="${t('credfile.password')}">
+    <input type="password" name="again" required autocomplete="new-password" aria-label="${t('credfile.password.confirm')}" placeholder="${t('credfile.password.confirm')}">
+    ${optional ? `<label><input type="checkbox" name="skip">${L('本次跳过备份','Skip this backup')}</label>` : ''}`,
+    optional ? L('继续','Continue') : L('下载','Download'), form => {
+      const { key, again, skip } = form.elements;
+      form.oninput = () => {
+        key.disabled = again.disabled = !!skip?.checked;
+        again.setCustomValidity(key.value === again.value ? '' : t('credfile.password.invalid'));
+      };
+    }, true);
+  if (!choice) return false;
+  if (choice.has('skip')) return true;
+  if (!await requireAccess([], true)) return false;
+  try {
+    const entries = [...allDecryptedCiphers,...allDecryptedTrash].filter(i => !i.raw.OrganizationId);
+    if (entries.some(i => i.decrypted.error)) {
+      const ok = await promptDialog(L('部分条目无法解密','Some items cannot be decrypted'),
+        L('这些条目只保留原始密文。','Only original ciphertext is available for these items.'), t('modal.confirm'), null, true);
+      if (!ok) return false;
+    }
+    const file = await encryptBackup(entries, folderMap, choice.get('key'));
+    saveAs(new Blob([file], {type:'application/json'}), `vault-backup-${Date.now()}.json`);
+    return !optional || !!await promptDialog(L('检查备份','Check backup'), L('请确认下载完成后继续。','Confirm your download completed before continuing.'), t('modal.confirm'), null, true);
+  } catch (err) { showToast(err.message,'error'); return false; }
+}
+
+// Read-only inspection never modifies the current vault or sends file contents.
+async function inspectBackup() {
+  const input = await promptDialog(t('backup.review'), `<p>${L('仅在本机查看，不会修改密码库。','Read-only. File contents stay on this device.')}</p>
+    <input type="file" name="file" aria-label="${t('backup.review')}" accept=".json" required>
+    <input type="password" name="key" placeholder="${t('credfile.password')}" aria-label="${t('credfile.password')}" required autocomplete="off">`);
+  if (!input) return;
+  let backup;
+  try {
+    backup = await readBackup(await input.get('file').arrayBuffer(),input.get('key'));
+  } catch {
+    showToast(L('无法读取备份，请检查文件和口令。','Cannot open backup. Check the file and password.'),'error');
+    return;
+  }
+  const names = backup.items.map(item => (item.deletedDate ? '[' + t('nav.trash') + '] ' : '') +
+    (item.data?.name || t('item.decrypt.fail')) + ' · ' + item.id);
+  await promptDialog(`${t('backup.review')} · ${names.length}`,
+    `<input type="search" name="query" aria-label="${L('搜索','Search')}" placeholder="${L('搜索','Search')}" autofocus>
+    <select name="record" size="6" aria-label="${L('备份条目','Backup items')}"></select>
+    <button type="button" class="btn-outline" id="reveal-backup">${t('drawer.show')}</button>
+    <pre class="backup-detail" hidden></pre>`, t('modal.confirm'), (form,dialog) => {
+      const { query, record } = form.elements;
+      const button = form.querySelector('#reveal-backup');
+      const details = form.querySelector('.backup-detail');
+      const hide = () => {
+        details.textContent = '';
+        details.hidden = true;
+        button.textContent = t('drawer.show');
+      };
+      query.oninput = () => {
+        hide();
+        const rows = [];
+        names.forEach((name,i) => {
+          if (name.toLowerCase().includes(query.value.toLowerCase())) rows.push(new Option(name,String(i)));
+        });
+        record.replaceChildren(...rows);
+        record.selectedIndex = 0;
+        button.disabled = !rows.length;
+      };
+      record.onchange = hide;
+      button.onclick = () => {
+        if (!details.hidden) return hide();
+        const data = backup.items[record.value]?.data;
+        details.textContent = data ? JSON.stringify(data,null,2) : L('此条目只保留原始密文。','Only the original ciphertext is available.');
+        details.hidden = false;
+        button.textContent = t('drawer.hide');
+      };
+      query.oninput();
+      const timeout = setTimeout(() => dialog.close(),idleTimeout);
+      dialog.addEventListener('close', () => clearTimeout(timeout), { once:true });
+    });
+}
+
+async function editUrls() {
+  const ids = [...selectedItems];
+  const form = await promptDialog(L('批量修改网址','Bulk edit URLs'), `
+    <label>${L('原网址，留空只改匹配方式','Exact URL, leave blank for match rules only')}<input name="from"></label>
+    <label>${L('新网址','Replacement URL')}<input name="to" type="url"></label>
+    <label>${L('匹配方式','Match rule')}<select name="match"> <option value="keep">${L('不变','Keep')}</option>${matchOptions(-2)}</select></label>`);
+  if (!form) return;
+  const opts = Object.fromEntries(form);
+  if (opts.to && (!opts.from || !site(opts.to))) return showToast(L('请输入原网址和有效的新网址','Enter the original and a valid web URL'),'error');
+  const set = new Set(ids);
+  const changed = allDecryptedCiphers.filter(i => set.has(i.id) && changedUrls(i,opts.from,opts.to,opts.match));
+  if (!changed.length) return showToast(L('没有匹配的更改','No matching changes'));
+  showConfirm(operationName('urls'), `${changed.length}/${ids.length}\n${opts.from || '*'} → ${opts.to || '='}\n${changed.map(i=>i.decrypted.name).join(', ')}`,
+    () => runBatch('urls', changed.map(i=>i.id), opts));
+}
+
+async function advancedSearch() {
+  const options = healthResult.issues.map(i => `<option value="${i.id}">${escHtml(i.label)}</option>`).join('');
+  const values = await promptDialog(L('高级搜索','Advanced search'), `
+    <label>${L('域名','Domain')}<input name="domain" autofocus></label>
+    <label>${L('账号','Account')}<input name="account"></label>
+    <label>${t('edit.label.folder')}<select name="folder"><option></option><option value="none">${t('item.no.folder')}</option>
+      ${folderList.map(f=>`<option>${escHtml(f.name)}</option>`).join('')}</select></label>
+    <label>${t('detail.type')}<select name="type"><option></option>${[1,2,3,4,5].map(i=>`<option value="${i}">${typeName(i)}</option>`).join('')}</select></label>
+    <label>${t('nav.health')}<select name="health"><option></option>${options}</select></label>
+    ${activity?.enabled ? `<label>${L('本机未使用天数（仅已知记录）','Days since use here (known dates only)')}<input type="number" min="1" name="unused"></label>` : ''}
+    <label>${L('未修改天数','Days since last edit')}<input type="number" min="1" name="older"></label>`);
+  if (!values) return;
+  searchQuery = [...values].filter(([,v])=>v.trim()).map(([k,v])=>k+':"'+v.trim().replaceAll('"','')+'"').join(' ');
+  $('#global-search').value = searchQuery;
+  switchView('search');
+}
+
+async function categorize() {
+  const groups = new Map();
+  for (const item of allDecryptedCiphers) {
+    if (item.type !== 1 || item.decrypted.error || item.decrypted.reprompt) continue;
+    const url = site(item.decrypted.uris?.[0]);
+    for (const key of [url?.hostname, item.decrypted.username]) {
+      if (!key) continue;
+      const label = (key === url?.hostname ? L('域名','Domain') : L('账号','Account')) + ' · ' + key;
+      if (!groups.has(label)) groups.set(label, new Set());
+      groups.get(label).add(item.id);
+    }
+  }
+  const options = [...groups].filter(([,ids])=>ids.size>1).sort((a,b)=>b[1].size-a[1].size);
+  if (!options.length) return showToast(t('review.no.matches'));
+  const data = await promptDialog(L('按域名或账号归类','Group by domain or account'),
+    `<select name="group" aria-label="${t('folder.move')}">${options.map(([name, ids],i)=>`<option value="${i}">${escHtml(name)} (${ids.size})</option>`).join('')}</select>`,t('folder.move'));
+  if (data) showMoveFolderModal([...options[Number(data.get('group'))][1]]);
+}
+
+async function commands() {
+  if ($('dialog[open]')) return;
+  const actions = [
+    [L('高级搜索','Advanced search'),advancedSearch],
+    [L('密码生成器','Password generator'),() => passwordGenerator()],
+    [L('按域名或账号归类','Group by domain or account'),categorize],
+    [L('操作记录与重试','History and retry'),showHistory],
+    [compact ? L('标准列表','Standard list') : L('紧凑表格','Compact table'), () => { compact = !compact; document.body.classList.toggle('compact',compact); switchView(currentView); }],
+    ...(!isDemoMode ? [
+      [L('加密备份','Encrypted backup'),()=>offerBackup(false)],
+      [icons ? L('关闭站点图标','Disable site icons') : L('启用站点图标','Enable site icons'), async () => {
+        if (!icons && !await promptDialog(L('启用站点图标','Enable site icons'),L('浏览器会直接访问站点并使用本地缓存。','Your browser will contact sites directly and cache icons locally.'),t('modal.confirm'),null,true)) return;
+        icons = !icons;
+        switchView(currentView);
+      }],
+      [L('锁定密码库','Lock vault'),()=>endSession(true)],
+      [L('切换账号','Switch account'),()=>endSession()],
+      [t('backup.review'),inspectBackup],
+      ...(activity ? [[activity.enabled ? L('关闭并清除使用记录','Clear and disable activity') : L('记录本机使用时间','Track local use'), async () => {
+        if (!await promptDialog(L('本机使用记录','Local activity'),
+          activity.enabled ? L('清除此账号在当前浏览器的使用记录？','Clear this account’s activity in this browser?') :
+          L('仅在本机加密记录复制登录信息和打开网址的时间。','Store encrypted timestamps in this browser when you copy login data or open a site.'),
+          t('modal.confirm'),null,true)) return;
+        try { await activity.toggle(); switchView(currentView); }
+        catch { showToast(L('本地存储不可用','Local storage unavailable'),'error'); }
+      }]] : []),
+    ] : []),
+    ...[...$$('.nav-item[data-view]')].map(btn=>[btn.querySelector('.nav-label')?.textContent || btn.dataset.view,()=>btn.click()]),
+  ];
+  await promptDialog(L('工具与导航','Tools and navigation'), `<input type="search" placeholder="Ctrl / ⌘ K" aria-label="${L('查找命令','Find command')}" autofocus>
+    <div class="command-list">${actions.map(([title],i)=>`<button type="button" data-action="${i}">${escHtml(title)}</button>`).join('')}</div>`, t('modal.confirm'), (form, dialog) => {
+    const input = form.querySelector('input');
+    const buttons = [...form.querySelectorAll('[data-action]')];
+    for (const button of buttons) button.onclick = () => { dialog.close(); actions[button.dataset.action][1](); };
+    input.oninput = () => { for (const btn of buttons) btn.hidden = !btn.textContent.toLowerCase().includes(input.value.toLowerCase()); };
+    form.onsubmit = e => { e.preventDefault(); buttons.find(btn=>!btn.hidden)?.click(); };
+    form.onkeydown = e => {
+      if (!['ArrowDown','ArrowUp'].includes(e.key)) return;
+      e.preventDefault();
+      const shown = buttons.filter(btn => !btn.hidden);
+      const current = shown.indexOf(document.activeElement);
+      if (!shown.length) return;
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const next = current < 0 ? (step > 0 ? 0 : shown.length - 1) : (current + step + shown.length) % shown.length;
+      shown[next].focus();
+    };
+  });
+}
+
+function resizer(container, property, min, max, sign) {
+  const handle = document.createElement('button');
+  handle.className = 'resize-handle';
+  handle.setAttribute('aria-label', L('调整宽度','Resize panel'));
+  const apply = width => document.documentElement.style.setProperty(property,Math.min(max,Math.max(min,width))+'px');
+  handle.onpointerdown = event => {
+    handle.setPointerCapture(event.pointerId);
+    const start = container.offsetWidth;
+    handle.onpointermove = e => apply(start + sign*(e.clientX-event.clientX));
+    handle.onlostpointercapture = () => { handle.onpointermove = null; };
+  };
+  handle.onkeydown = event => {
+    if (['ArrowLeft','ArrowRight'].includes(event.key)) {
+      event.preventDefault();
+      apply(container.offsetWidth + sign*(event.key==='ArrowLeft' ? -16 : 16));
+    }
+  };
+  container.append(handle);
+}
+
+function setupTools() {
+  $('#tools').onclick = commands;
+  $('#batch-urls').onclick = editUrls;
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      commands();
+    }
+  });
+  resizer($('#sidebar'),'--sidebar-w',190,380,1);
+  resizer($('#detail-drawer'),'--drawer-w',380,860,-1);
+}
+
+function setupProfiles() {
+  const select = $('#profiles');
+  const storage = 'vault-profiles';
+  let profiles = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem(storage) || '[]');
+    if (Array.isArray(saved)) profiles = saved.filter(p => typeof p?.email === 'string' && typeof p?.server === 'string');
+  } catch { /* no saved profiles */ }
+  const render = () => {
+    select.replaceChildren(new Option(L('选择账号','Choose profile'), ''));
+    profiles.forEach(({ server, email }, i) => select.add(new Option(`${email} · ${server || 'bitwarden.com'}`, String(i))));
+    select.hidden = !profiles.length;
+    $('#forget-profile').hidden = !profiles.length;
+  };
+  const persist = () => {
+    try { localStorage.setItem(storage, JSON.stringify(profiles)); render(); }
+    catch { showToast(L('无法保存配置','Profile storage unavailable'),'error'); }
+  };
+  render();
+  select.onchange = () => {
+    const p = profiles[select.value];
+    if (!p) return;
+    $('#client-secret').value = $('#client-id').value = $('#api-password').value = '';
+    $('#api-email').value = p.email;
+    setServerSelection(p.server);
+  };
+  $('#save-profile').onclick = () => {
+    try {
+      const server = getSelectedServerUrl(), email = $('#api-email').value.trim();
+      if (!email || !$('#api-email').reportValidity()) return showToast(t('login.email.label'),'warning');
+      profiles = [{server,email}, ...profiles.filter(p=>p.server!==server || p.email!==email)];
+      persist();
+      select.value = '0';
+    } catch (error) { showToast(error.message,'error'); }
+  };
+  $('#forget-profile').onclick = () => {
+    if (select.value === '') return;
+    profiles.splice(Number(select.value),1);
+    persist();
+  };
+  $('#diagnose').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const candidate = new BitwardenClient(getSelectedServerUrl());
+      if (!crypto.subtle) throw new Error(L('需要 HTTPS 或 localhost','Use HTTPS or localhost'));
+      const response = await fetch(candidate.apiUrl + '/config', { credentials:'omit', redirect:'error', signal:AbortSignal.timeout(8000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status} · ${L('检查地址、证书和代理白名单','Check URL, TLS and proxy allowlist')}`);
+      const config = await response.json();
+      if (!config || typeof config !== 'object') throw new Error('Invalid config');
+      showToast(`${L('API 可达','API reachable')} · ${config.version || config.Version || 'OK'}`,'success');
+    } catch (err) { showToast(err.message,'error'); }
+    finally { button.disabled = false; }
+  };
 }

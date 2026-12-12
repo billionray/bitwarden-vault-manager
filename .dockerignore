@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!index.html
+!server.js
+!vite.config.js
+!functions/
+!functions/*.js
+!src/
+!src/*.js
+!src/*.css
+!public/
+!public/*.svg
+!public/*.txt

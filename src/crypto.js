@@ -18,8 +18,16 @@ const EncType = {
  * Derive the Master Key from master password + email using PBKDF2 or Argon2
  */
 export async function makeMasterKey(password, email, kdfConfig) {
+  const { kdf, kdfIterations, kdfMemory, kdfParallelism, salt } = kdfConfig;
+  const inRange = (value,max) => Number.isSafeInteger(value) && value > 0 && value <= max;
+  // Bound both server input and cached parameters before any expensive computation.
+  // Older PBKDF2 accounts can have fewer iterations than newly registered accounts.
+  if (!(kdf === KdfType.PBKDF2 && inRange(kdfIterations, 2_000_000)) &&
+      !(kdf === KdfType.Argon2id && inRange(kdfIterations, 10) && inRange(kdfMemory, 1024) &&
+        inRange(kdfParallelism, 16))) throw new Error('Invalid or unsupported KDF parameters');
+  if (salt != null && (typeof salt !== 'string' || !salt.length)) throw new Error('Invalid KDF salt');
   const passwordBytes = new TextEncoder().encode(password);
-  const saltBytes = new TextEncoder().encode(email.toLowerCase().trim());
+  const saltBytes = new TextEncoder().encode(salt ?? email.toLowerCase().trim());
 
   if (kdfConfig.kdf === KdfType.Argon2id) {
     // Use the browser bundle, which embeds the WASM payload. Importing the
@@ -155,7 +163,7 @@ export async function decryptToString(cipherString, keys) {
   if (!cipherString) return null;
   const bytes = await decryptCipherString(cipherString, keys);
   if (!bytes) return null;
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder('utf-8', { fatal:true, ignoreBOM:true }).decode(bytes);
 }
 
 /**
@@ -194,6 +202,7 @@ function parseCipherString(str) {
   const dotIndex = str.indexOf('.');
   const encType = parseInt(str.substring(0, dotIndex), 10);
   const parts = str.substring(dotIndex + 1).split('|');
+  if (encType === EncType.AesCbc256_B64 && parts.length !== 2) throw new Error('Invalid legacy CipherString');
 
   return {
     encType,

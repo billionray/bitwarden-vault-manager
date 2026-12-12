@@ -168,6 +168,8 @@ function makeCipher({ name, url, username, password, folderId, totp, notes, fiel
     raw,
     decrypted: {
       name,
+      favorite: raw.Favorite,
+      reprompt: raw.Reprompt,
       username: username || '',
       password: password || '',
       uri: url || '',

@@ -1,6 +1,11 @@
 import { encryptString, decryptSymmetricKey } from './crypto.js';
 import { t } from './i18n.js';
 
+export async function uriChecksum(uri) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uri));
+  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
+
 export async function buildCipherCreatePayload(op, isDemoMode, symKey) {
   const enc = async (val) => {
     if (!val) return null;
@@ -22,8 +27,11 @@ export async function buildCipherCreatePayload(op, isDemoMode, symKey) {
     const uris = [];
     for (const uri of (op.uris || [])) {
       if (uri) {
+        const text = typeof uri === 'string' ? uri : uri.uri;
+        if (!text) throw new Error('Missing URI');
         uris.push({
-          uri: await enc(typeof uri === 'string' ? uri : uri.uri),
+          uri: await enc(text),
+          uriChecksum: await enc(await uriChecksum(text)),
           match: typeof uri === 'string' ? null : uri.match,
         });
       }

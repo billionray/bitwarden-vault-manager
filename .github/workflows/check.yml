@@ -1,0 +1,22 @@
+name: Vault checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: docker compose config --quiet
+      - run: docker build -t vault-manager:test .
+      - name: Smoke test container
+        run: |
+          docker run -d --read-only -p 127.0.0.1:8080:8080 vault-manager:test
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/ | grep 'Vault Manager'

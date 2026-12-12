@@ -3,25 +3,17 @@
  * Provides real-time search and quick-filter capabilities across decrypted vault items
  */
 
-/**
- * Quick filter definitions
- */
+import { checks } from './health-engine.js';
+
 export const QUICK_FILTERS = [
-  { id: 'no-url',      labelKey: 'filter.no.url', test: c => c.type === 1 && (!c.decrypted?.uris || c.decrypted.uris.filter(Boolean).length === 0) },
-  { id: 'no-name',     labelKey: 'filter.no.name', test: c => !c.decrypted?.name || c.decrypted.name.trim() === '' },
-  { id: 'no-folder',   labelKey: 'filter.no.folder', test: c => !c.raw?.FolderId },
-  { id: 'has-passkey', labelKey: 'filter.has.passkey', test: c => (c.raw?.Login?.Fido2Credentials?.length || 0) > 0 },
-  { id: 'has-totp',    labelKey: 'filter.has.totp', test: c => !!c.decrypted?.totp },
-  { id: 'weak-pw',     labelKey: 'filter.weak.pw', test: c => {
-    const pw = c.decrypted?.password;
-    if (!pw || c.type !== 1) return false;
-    return pw.length < 8 || /^\d+$/.test(pw) || /^[a-zA-Z]+$/.test(pw);
-  }},
-  { id: 'empty-pw',    labelKey: 'filter.empty.pw', test: c => c.type === 1 && (!c.decrypted?.password || c.decrypted.password.trim() === '') && !(c.raw?.Login?.Fido2Credentials?.length > 0) },
-  { id: 'http-uri',    labelKey: 'filter.http.uri', test: c => {
-    const uris = c.decrypted?.uris || [];
-    return uris.some(u => u && u.startsWith('http://'));
-  }},
+  { id: 'no-url', labelKey: 'filter.no.url', test: checks.noUrl },
+  { id: 'no-name', labelKey: 'filter.no.name', test: checks.noName },
+  { id: 'no-folder', labelKey: 'filter.no.folder', test: c => !c.raw?.FolderId },
+  { id: 'has-passkey', labelKey: 'filter.has.passkey', test: c => !!c.raw?.Login?.Fido2Credentials?.length },
+  { id: 'has-totp', labelKey: 'filter.has.totp', test: c => !!c.decrypted?.totp },
+  { id: 'weak-pw', labelKey: 'filter.weak.pw', test: checks.weak },
+  { id: 'empty-pw', labelKey: 'filter.empty.pw', test: checks.empty },
+  { id: 'http-uri', labelKey: 'filter.http.uri', test: checks.http },
   { id: 'decrypt-fail', labelKey: 'filter.decrypt.fail', test: c => !!c.decrypted?.error },
 ];
 
@@ -34,6 +26,7 @@ export const TYPE_FILTERS = [
   { id: 'card',     labelKey: 'type.card', type: 3 },
   { id: 'identity', labelKey: 'type.identity', type: 4 },
   { id: 'note',     labelKey: 'type.note', type: 2 },
+  { id: 'ssh',      labelKey: 'type.sshkey', type: 5 },
 ];
 
 /**
@@ -74,6 +67,7 @@ export function searchAndFilter(ciphers, opts = {}) {
     const q = query.toLowerCase().trim();
     results = results.filter(c => {
       const name = (c.decrypted?.name || '').toLowerCase();
+      if (c.decrypted?.reprompt) return name.includes(q);
       const username = (c.decrypted?.username || '').toLowerCase();
       const notes = (c.decrypted?.notes || '').toLowerCase();
       const uris = (c.decrypted?.uris || []).join(' ').toLowerCase();

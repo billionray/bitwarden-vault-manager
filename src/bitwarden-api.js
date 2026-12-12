@@ -66,6 +66,51 @@ function getServerConfig(serverUrl = '') {
   return SERVERS[normalized] || null;
 }
 
+const aliases = new Map([
+  ['SSN','ssn'], ['SSHKey','sshKey'], ['URI','uri'], ['URIs','uris'], ['URIChecksum','uriChecksum'],
+  ['FIDO2Credentials','fido2Credentials'], ['ID','id'],
+]);
+
+// Convert field names at schema boundaries only, never opaque dictionary keys.
+export function schemaFields(source) {
+  return Object.fromEntries(Object.entries(source || {}).map(([key, value]) =>
+    [aliases.get(key) ?? key.charAt(0).toLowerCase() + key.slice(1), value]));
+}
+
+export function normalizeCipher(source) {
+  const c = schemaFields(source);
+  if (!c.id || typeof c.id !== 'string' || !Number.isInteger(c.type)) throw new Error('Invalid cipher response');
+  const login = schemaFields(c.login);
+  const malformed = [];
+  function array(value, field) {
+    if (value == null) return [];
+    if (Array.isArray(value) && value.every(entry => entry && typeof entry === 'object' && !Array.isArray(entry))) return value;
+    malformed.push(field);
+    return [];
+  }
+  const uris = array(login.uris, 'uris');
+  const links = !uris.length && login.uri ? [{ uri: login.uri }] : uris;
+  return {
+    _original: source, _malformed: malformed,
+    Id: c.id, Type: c.type, Name: c.name, Notes: c.notes, FolderId: c.folderId ?? null,
+    Favorite: c.favorite ?? false, Reprompt: c.reprompt ?? 0,
+    OrganizationId: c.organizationId ?? null, CollectionIds: c.collectionIds ?? [],
+    RevisionDate: c.revisionDate, CreationDate: c.creationDate, DeletedDate: c.deletedDate ?? null,
+    Login: c.login ? {
+      Username: login.username, Password: login.password,
+      PasswordRevisionDate: login.passwordRevisionDate, Totp: login.totp,
+      Uris: links.map(entry => {
+        const { uri, match, uriChecksum } = schemaFields(entry);
+        return { Uri: uri, Match: match ?? null, UriChecksum: uriChecksum };
+      }),
+      Fido2Credentials: array(login.fido2Credentials, 'passkeys'),
+    } : null,
+    Card: c.card, Identity: c.identity, SecureNote: c.secureNote, SshKey: c.sshKey,
+    Fields: array(c.fields, 'fields'), PasswordHistory: array(c.passwordHistory, 'passwordHistory'),
+    Key: c.key ?? null,
+  };
+}
+
 export class BitwardenClient {
   constructor(serverUrl = '') {
     const normalizedServerUrl = normalizeServerUrl(serverUrl);
@@ -90,6 +135,8 @@ export class BitwardenClient {
   async prelogin(email) {
     const res = await fetch(`${this.identityUrl}/accounts/prelogin`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'Content-Type': 'application/json',
         'Bitwarden-Client-Version': this.clientVersion,
@@ -98,12 +145,10 @@ export class BitwardenClient {
       body: JSON.stringify({ email }),
     });
     if (!res.ok) throw new Error(`Prelogin failed: ${res.status}`);
-    const data = await res.json();
+    const data = schemaFields(await res.json());
     return {
-      kdf: data.kdf ?? data.Kdf ?? 0,
-      kdfIterations: data.kdfIterations ?? data.KdfIterations ?? 600000,
-      kdfMemory: data.kdfMemory ?? data.KdfMemory ?? 64,
-      kdfParallelism: data.kdfParallelism ?? data.KdfParallelism ?? 4,
+      kdf:data.kdf, kdfIterations:data.kdfIterations,
+      kdfMemory:data.kdfMemory, kdfParallelism:data.kdfParallelism,
     };
   }
 
@@ -111,7 +156,7 @@ export class BitwardenClient {
    * Login with Personal API Key (bypasses CAPTCHA & 2FA)
    * client_id format: "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
    */
-  async loginWithApiKey(clientId, clientSecret) {
+  async loginWithApiKey(clientId, clientSecret, email) {
     const body = new URLSearchParams({
       grant_type: 'client_credentials',
       client_id: clientId,
@@ -119,11 +164,13 @@ export class BitwardenClient {
       scope: 'api',
       deviceType: '9',
       deviceIdentifier: crypto.randomUUID(),
-      deviceName: 'Bitwarden Dedup Tool',
+      deviceName: 'Bitwarden Vault Manager',
     });
 
     const res = await fetch(`${this.identityUrl}/connect/token`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Bitwarden-Client-Version': this.clientVersion,
@@ -137,21 +184,29 @@ export class BitwardenClient {
       throw new Error(data.error_description || data.ErrorModel?.Message || `API Key login failed: ${res.status}`);
     }
 
+    if (!data.access_token) throw new Error('Missing access token');
+    const token = schemaFields(data);
+    const options = schemaFields(token.userDecryptionOptions);
+    const unlock = schemaFields(options.masterPasswordUnlock);
+    const nested = schemaFields(unlock.kdf);
+    const encryptedKey = unlock.masterKeyEncryptedUserKey ?? token.key;
+    if (!encryptedKey) throw new Error('Missing master-password unlock key');
+
+    let kdfConfig = {
+      kdf: nested.kdfType ?? token.kdf,
+      kdfIterations: nested.iterations ?? token.kdfIterations,
+      kdfMemory: nested.memory ?? token.kdfMemory,
+      kdfParallelism: nested.parallelism ?? token.kdfParallelism,
+    };
+    if (email && (kdfConfig.kdf == null || kdfConfig.kdfIterations == null ||
+        (kdfConfig.kdf === 1 && (kdfConfig.kdfMemory == null || kdfConfig.kdfParallelism == null)))) {
+      kdfConfig = await this.prelogin(email);
+    }
+    if (unlock.salt != null) kdfConfig.salt = unlock.salt;
+
     this.accessToken = data.access_token;
     this.refreshToken = data.refresh_token;
-
-    return {
-      accessToken: data.access_token,
-      encryptedKey: data.Key ?? data.key,
-      encryptedPrivateKey: data.PrivateKey ?? data.privateKey,
-      // KDF params from login response (more reliable than prelogin!)
-      kdfConfig: {
-        kdf: data.Kdf ?? data.kdf ?? 0,
-        kdfIterations: data.KdfIterations ?? data.kdfIterations ?? 600000,
-        kdfMemory: (data.KdfMemory ?? data.kdfMemory ?? 64),
-        kdfParallelism: (data.KdfParallelism ?? data.kdfParallelism ?? 4),
-      },
-    };
+    return { accessToken:data.access_token, encryptedKey, encryptedPrivateKey:token.privateKey, kdfConfig };
   }
 
   /**
@@ -166,7 +221,7 @@ export class BitwardenClient {
       client_id: 'web',
       deviceType: '9',
       deviceIdentifier: crypto.randomUUID(),
-      deviceName: 'Bitwarden Dedup Tool',
+      deviceName: 'Bitwarden Vault Manager',
     });
 
     if (twoFactorToken) {
@@ -180,6 +235,8 @@ export class BitwardenClient {
 
     const res = await fetch(`${this.identityUrl}/connect/token`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Bitwarden-Client-Version': this.clientVersion,
@@ -206,6 +263,7 @@ export class BitwardenClient {
       throw new Error(data.error_description || data.ErrorModel?.Message || `Login failed: ${res.status}`);
     }
 
+    if (!data.access_token) throw new Error('Missing access token');
     this.accessToken = data.access_token;
     this.refreshToken = data.refresh_token;
 
@@ -226,39 +284,10 @@ export class BitwardenClient {
     
     // Normalize response keys: Bitwarden API returns camelCase, 
     // but our code expects PascalCase throughout
-    const ciphers = (data.Ciphers || data.ciphers || []).map(c => ({
-      _original: c, // Preserve full original API response for updateCipher
-      Id: c.Id || c.id,
-      Type: c.Type ?? c.type,
-      Name: c.Name || c.name,
-      Notes: c.Notes || c.notes,
-      FolderId: c.FolderId || c.folderId,
-      Favorite: c.Favorite ?? c.favorite ?? false,
-      Reprompt: c.Reprompt ?? c.reprompt ?? 0,
-      OrganizationId: c.OrganizationId || c.organizationId || null,
-      CollectionIds: c.CollectionIds || c.collectionIds || [],
-      RevisionDate: c.RevisionDate || c.revisionDate,
-      CreationDate: c.CreationDate || c.creationDate,
-      DeletedDate: c.DeletedDate || c.deletedDate || null,
-      Login: c.Login || c.login ? {
-        Username: (c.Login || c.login)?.Username || (c.Login || c.login)?.username,
-        Password: (c.Login || c.login)?.Password || (c.Login || c.login)?.password,
-        PasswordRevisionDate: (c.Login || c.login)?.PasswordRevisionDate || (c.Login || c.login)?.passwordRevisionDate,
-        Totp: (c.Login || c.login)?.Totp || (c.Login || c.login)?.totp,
-        Uris: ((c.Login || c.login)?.Uris || (c.Login || c.login)?.uris || []).map(u => ({
-          Uri: u.Uri || u.uri,
-          Match: u.Match ?? u.match,
-        })),
-        Fido2Credentials: (c.Login || c.login)?.Fido2Credentials || (c.Login || c.login)?.fido2Credentials || [],
-      } : null,
-      Card: c.Card || c.card,
-      Identity: c.Identity || c.identity,
-      SecureNote: c.SecureNote || c.secureNote,
-      SshKey: c.SshKey || c.sshKey || null,
-      Fields: c.Fields || c.fields || [],
-      PasswordHistory: c.PasswordHistory || c.passwordHistory || [],
-      Key: c.Key || c.key || null,
-    }));
+    const entries = data.Ciphers ?? data.ciphers;
+    if (!Array.isArray(entries)) throw new Error('Invalid sync response');
+    const ciphers = entries.map(normalizeCipher);
+    if (new Set(ciphers.map(c => c.Id)).size !== ciphers.length) throw new Error('Duplicate cipher ID');
 
     // Separate active and trashed items
     const activeCiphers = ciphers.filter(c => !c.DeletedDate);
@@ -277,212 +306,48 @@ export class BitwardenClient {
    * Get a single cipher by ID
    */
   async getCipher(id) {
-    const res = await this._authedFetch(`${this.apiUrl}/ciphers/${id}`);
+    const res = await this._authedFetch(`${this.apiUrl}/ciphers/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`Get cipher failed: ${res.status}`);
     return res.json();
   }
 
-  /**
-   * Update a cipher (for merging passkeys)
-   * Uses GET-then-PUT approach: fetches the current cipher first to ensure
-   * all required fields (especially Key for per-cipher encryption) are present.
-   */
-  async updateCipher(id, cipherData) {
-    const src = cipherData;
-
-    // Step 1: GET the current cipher from the API to get all required fields
-    let current = null;
-    try {
-      const getRes = await this._authedFetch(`${this.apiUrl}/ciphers/${id}`);
-      if (getRes.ok) {
-        current = await getRes.json();
-        console.log(`[updateCipher] GET /ciphers/${id} OK, has key:`, !!(current.key || current.Key));
-      }
-    } catch (e) {
-      console.warn(`[updateCipher] GET /ciphers/${id} failed, using source data:`, e.message);
+  // Compare against the revision the user actually reviewed, never silently rebase a draft.
+  async assertCurrent(item) {
+    const current = normalizeCipher(await this.getCipher(item.id));
+    if (!item.raw.RevisionDate || item.id !== current.Id || item.type !== current.Type ||
+        current.RevisionDate !== item.raw.RevisionDate || current.Key !== (item.raw.Key ?? null) ||
+        current.DeletedDate || current.OrganizationId || current._original.edit === false || current._original.Edit === false) {
+      throw new Error('Revision conflict or read-only item. Sync and review before saving.');
     }
-
-    const base = current || src;
-    const g = (obj, ...keys) => { for (const k of keys) { if (obj && obj[k] != null) return obj[k]; } return null; };
-
-    // Step 2: Build a clean camelCase payload matching official Bitwarden CipherRequest spec
-    const revDate = g(base, 'RevisionDate', 'revisionDate', 'LastKnownRevisionDate', 'lastKnownRevisionDate');
-    const payload = {
-      type: g(src, 'Type', 'type') ?? g(base, 'Type', 'type'),
-      organizationId: g(src, 'OrganizationId', 'organizationId') || g(base, 'OrganizationId', 'organizationId') || null,
-      folderId: 'FolderId' in src ? src.FolderId : ('folderId' in src ? src.folderId : (g(base, 'FolderId', 'folderId') || null)),
-      name: g(src, 'Name', 'name') || g(base, 'Name', 'name'),
-      notes: 'Notes' in src ? src.Notes : ('notes' in src ? src.notes : (g(base, 'Notes', 'notes') || null)),
-      favorite: (src.Favorite ?? src.favorite ?? g(base, 'Favorite', 'favorite')) ?? false,
-      reprompt: (src.Reprompt ?? src.reprompt ?? g(base, 'Reprompt', 'reprompt')) ?? 0,
-      lastKnownRevisionDate: revDate || new Date().toISOString(),
-    };
-
-    // Key (critical for per-cipher encryption items)
-    const keyVal = g(src, 'Key', 'key') || (current && g(current, 'Key', 'key')) || null;
-    if (keyVal) {
-      payload.key = keyVal;
-    }
-
-    // Fields
-    const srcFields = g(src, 'Fields', 'fields') || g(base, 'Fields', 'fields') || [];
-    payload.fields = srcFields.map(f => ({
-      type: f.Type ?? f.type ?? 0,
-      name: f.Name || f.name || null,
-      value: f.Value || f.value || null,
-      linkedId: f.LinkedId ?? f.linkedId ?? null,
-    }));
-
-    // Password history
-    const srcPH = g(src, 'PasswordHistory', 'passwordHistory') || g(base, 'PasswordHistory', 'passwordHistory') || null;
-    payload.passwordHistory = srcPH ? srcPH.map(ph => ({
-      lastUsedDate: ph.LastUsedDate || ph.lastUsedDate || null,
-      password: ph.Password || ph.password || null,
-    })) : null;
-
-    // Login
-    const srcLogin = g(src, 'Login', 'login');
-    if (srcLogin) {
-      const freshLogin = current ? g(current, 'Login', 'login') || {} : {};
-      // Merge: start from fresh, override with our changes
-      const login = {};
-      login.username = g(srcLogin, 'Username', 'username') ?? g(freshLogin, 'Username', 'username') ?? null;
-      login.password = g(srcLogin, 'Password', 'password') ?? g(freshLogin, 'Password', 'password') ?? null;
-      login.passwordRevisionDate = g(srcLogin, 'PasswordRevisionDate', 'passwordRevisionDate') || g(freshLogin, 'PasswordRevisionDate', 'passwordRevisionDate') || null;
-      login.totp = g(srcLogin, 'Totp', 'totp') ?? g(freshLogin, 'Totp', 'totp') ?? null;
-      login.autofillOnPageLoad = g(srcLogin, 'AutofillOnPageLoad', 'autofillOnPageLoad') ?? g(freshLogin, 'AutofillOnPageLoad', 'autofillOnPageLoad') ?? null;
-
-      // URIs
-      const srcUris = g(srcLogin, 'Uris', 'uris') || g(freshLogin, 'Uris', 'uris') || [];
-      login.uris = srcUris.map(u => {
-        const uriObj = {
-          uri: g(u, 'Uri', 'uri') || null,
-          match: u.Match ?? u.match ?? null,
-        };
-        // Preserve uriChecksum for unchanged URIs
-        const checksum = g(u, 'UriChecksum', 'uriChecksum');
-        if (checksum) {
-          uriObj.uriChecksum = checksum;
-        }
-        return uriObj;
-      });
-
-      // Fido2 credentials — preserve from fresh GET, override if src has them
-      const fido2 = g(srcLogin, 'Fido2Credentials', 'fido2Credentials') || g(freshLogin, 'Fido2Credentials', 'fido2Credentials') || null;
-      if (fido2) {
-        login.fido2Credentials = fido2.map(k => ({
-          credentialId: g(k, 'CredentialId', 'credentialId') || null,
-          keyType: g(k, 'KeyType', 'keyType') || null,
-          keyAlgorithm: g(k, 'KeyAlgorithm', 'keyAlgorithm') || null,
-          keyCurve: g(k, 'KeyCurve', 'keyCurve') || null,
-          keyValue: g(k, 'KeyValue', 'keyValue') || null,
-          rpId: g(k, 'RpId', 'rpId') || null,
-          rpName: g(k, 'RpName', 'rpName') || null,
-          counter: g(k, 'Counter', 'counter') || null,
-          userHandle: g(k, 'UserHandle', 'userHandle') || null,
-          userName: g(k, 'UserName', 'userName') || null,
-          userDisplayName: g(k, 'UserDisplayName', 'userDisplayName') || null,
-          discoverable: g(k, 'Discoverable', 'discoverable') || null,
-          creationDate: g(k, 'CreationDate', 'creationDate') || null,
-        }));
-      }
-
-      payload.login = login;
-    }
-
-    // Card
-    const srcCard = g(src, 'Card', 'card');
-    if (srcCard) {
-      const freshCard = current ? g(current, 'Card', 'card') || {} : {};
-      const merged = { ...freshCard, ...srcCard };
-      payload.card = {
-        cardholderName: g(merged, 'CardholderName', 'cardholderName') || null,
-        brand: g(merged, 'Brand', 'brand') || null,
-        number: g(merged, 'Number', 'number') || null,
-        expMonth: g(merged, 'ExpMonth', 'expMonth') || null,
-        expYear: g(merged, 'ExpYear', 'expYear') || null,
-        code: g(merged, 'Code', 'code') || null,
-      };
-    } else {
-      payload.card = null;
-    }
-
-    // Identity
-    const srcId = g(src, 'Identity', 'identity');
-    if (srcId) {
-      const freshId = current ? g(current, 'Identity', 'identity') || {} : {};
-      const merged = { ...freshId, ...srcId };
-      const idFields = ['title','firstName','middleName','lastName','address1','address2','address3','city','state','postalCode','country','company','email','phone','ssn','username','passportNumber','licenseNumber'];
-      payload.identity = {};
-      for (const f of idFields) {
-        const upper = f.charAt(0).toUpperCase() + f.slice(1);
-        payload.identity[f] = g(merged, upper, f) || null;
-      }
-    } else {
-      payload.identity = null;
-    }
-
-    // SecureNote
-    const srcSN = g(src, 'SecureNote', 'secureNote');
-    if (srcSN) {
-      payload.secureNote = { type: srcSN.Type ?? srcSN.type ?? 0 };
-    } else {
-      payload.secureNote = null;
-    }
-
-    // SshKey
-    const srcSsh = g(src, 'SshKey', 'sshKey');
-    if (srcSsh) {
-      const freshSsh = current ? g(current, 'SshKey', 'sshKey') || {} : {};
-      const merged = { ...freshSsh, ...srcSsh };
-      payload.sshKey = {
-        privateKey: g(merged, 'PrivateKey', 'privateKey') || null,
-        publicKey: g(merged, 'PublicKey', 'publicKey') || null,
-        keyFingerprint: g(merged, 'KeyFingerprint', 'keyFingerprint') || null,
-      };
-    } else {
-      payload.sshKey = null;
-    }
-
-    console.log(`[updateCipher] PUT /ciphers/${id} key=${!!payload.key}`, JSON.stringify(payload).substring(0, 2000));
-
-    const res = await this._authedFetch(`${this.apiUrl}/ciphers/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      console.error(`[updateCipher] FAILED for ${id}:`, JSON.stringify(err));
-      throw new Error(`Update cipher failed: ${res.status} - ${err.message || err.Message || JSON.stringify(err)}`);
-    }
-    return res.json();
+    return current;
   }
 
-  /**
-   * Create a new cipher (for merge: create-then-delete strategy)
-   * Accepts a fully constructed CipherRequest payload (camelCase, encrypted fields)
-   */
+  async updateCipher(item, payload) {
+    const current = await this.assertCurrent(item);
+    if ((payload.key ?? null) !== current.Key || payload.type !== current.Type) throw new Error('Invalid item key or type');
+    const res = await this._authedFetch(`${this.apiUrl}/ciphers/${encodeURIComponent(item.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, lastKnownRevisionDate: item.raw.RevisionDate }),
+    });
+    if (!res.ok) throw new Error(`Update failed: ${res.status}`);
+    return item.id;
+  }
+
   async createCipher(cipherPayload) {
-    console.log('[createCipher] POST /ciphers', JSON.stringify(cipherPayload).substring(0, 1500));
     const res = await this._authedFetch(`${this.apiUrl}/ciphers`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(cipherPayload),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      console.error('[createCipher] FAILED:', JSON.stringify(err));
-      throw new Error(`Create cipher failed: ${res.status} - ${err.Message || err.message || JSON.stringify(err)}`);
-    }
+    if (!res.ok) throw new Error(`Create failed: ${res.status}`);
     const result = await res.json();
-    console.log('[createCipher] SUCCESS, new id:', result.id || result.Id);
+    if (!(result.id || result.Id)) throw new Error('Missing created item ID. Sync to verify.');
     return result;
   }
 
-  /**
-   * Soft-delete ciphers in bulk (moves to trash)
-   */
   async softDeleteBulk(ids) {
     const res = await this._authedFetch(`${this.apiUrl}/ciphers/delete`, {
       method: 'PUT',
@@ -499,6 +364,8 @@ export class BitwardenClient {
   async createFolder(encryptedName) {
     const res = await this._authedFetch(`${this.apiUrl}/folders`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: encryptedName }),
     });
@@ -515,7 +382,7 @@ export class BitwardenClient {
    * @param {string} encryptedName - The new encrypted folder name
    */
   async updateFolder(id, encryptedName) {
-    const res = await this._authedFetch(`${this.apiUrl}/folders/${id}`, {
+    const res = await this._authedFetch(`${this.apiUrl}/folders/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: encryptedName }),
@@ -532,7 +399,7 @@ export class BitwardenClient {
    * @param {string} id - Folder ID
    */
   async deleteFolder(id) {
-    const res = await this._authedFetch(`${this.apiUrl}/folders/${id}`, {
+    const res = await this._authedFetch(`${this.apiUrl}/folders/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
     if (!res.ok) throw new Error(`Delete folder failed: ${res.status}`);
@@ -566,25 +433,14 @@ export class BitwardenClient {
    * Permanently delete ciphers (bulk) — irreversible!
    */
   async permanentDeleteBulk(ids) {
-    const res = await this._authedFetch(`${this.apiUrl}/ciphers/delete-admin`, {
-      method: 'PUT',
+    const res = await this._authedFetch(`${this.apiUrl}/ciphers`, {
+      method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
     });
-    // Try alternative endpoint if admin fails
-    if (!res.ok) {
-      const res2 = await this._authedFetch(`${this.apiUrl}/ciphers/delete`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids }),
-      });
-      if (!res2.ok) throw new Error(`Permanent delete failed: ${res2.status}`);
-    }
+    if (!res.ok) throw new Error(`Permanent delete failed: ${res.status}`);
   }
 
-  /**
-   * Export vault as encrypted JSON (for merge fallback)
-   */
   async exportVault() {
     const res = await this._authedFetch(`${this.apiUrl}/ciphers`, {
       method: 'GET',
@@ -602,6 +458,8 @@ export class BitwardenClient {
   async importCiphers(importData) {
     const res = await this._authedFetch(`${this.apiUrl}/ciphers/import`, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(importData),
     });
@@ -612,7 +470,7 @@ export class BitwardenClient {
   }
 
   async _authedFetch(url, options = {}) {
-    const maxRetries = 3;
+    const maxRetries = ['GET', 'HEAD'].includes(options.method || 'GET') ? 3 : 0;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const headers = {
         ...options.headers,
@@ -621,7 +479,7 @@ export class BitwardenClient {
         'Bitwarden-Client-Name': 'web',
       };
       try {
-        const res = await fetch(url, { ...options, headers });
+        const res = await fetch(url, { signal: AbortSignal.timeout(30000), ...options, headers, redirect: 'error' });
         // 4xx = business error, don't retry; 2xx/3xx = success
         if (res.ok || res.status < 500) return res;
         // 5xx = server error, retry unless last attempt

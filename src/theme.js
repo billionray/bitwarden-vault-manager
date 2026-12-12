@@ -4,6 +4,7 @@
  */
 
 let currentTheme = 'dark';
+let hasPreference = false;
 
 export function getTheme() {
   return currentTheme;
@@ -12,7 +13,8 @@ export function getTheme() {
 export function setTheme(mode) {
   if (mode !== 'light' && mode !== 'dark') return;
   currentTheme = mode;
-  localStorage.setItem('bw-theme', mode);
+  hasPreference = true;
+  try { localStorage.setItem('bw-theme', mode); } catch { /* Optional preference */ }
   document.documentElement.setAttribute('data-theme', mode);
   window.dispatchEvent(new CustomEvent('themeChanged', { detail: { theme: mode } }));
 }
@@ -22,9 +24,11 @@ export function toggleTheme() {
 }
 
 export function initTheme() {
-  const saved = localStorage.getItem('bw-theme');
+  let saved;
+  try { saved = localStorage.getItem('bw-theme'); } catch { /* Optional preference */ }
   if (saved && (saved === 'light' || saved === 'dark')) {
     currentTheme = saved;
+    hasPreference = true;
   } else {
     currentTheme = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   }
@@ -32,8 +36,10 @@ export function initTheme() {
 
   // Listen for OS theme changes (only if user hasn't manually set a preference)
   window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', (e) => {
-    if (!localStorage.getItem('bw-theme')) {
-      setTheme(e.matches ? 'light' : 'dark');
+    if (!hasPreference) {
+      currentTheme = e.matches ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', currentTheme);
+      window.dispatchEvent(new CustomEvent('themeChanged', { detail: { theme: currentTheme } }));
     }
   });
 }

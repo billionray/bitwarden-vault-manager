@@ -21,7 +21,7 @@ export function isPrivateHostname(hostname) {
   return false;
 }
 
-export function createSelfHostedProxyUrl(rawUrl, { publicOnly = false, allowedBases } = {}) {
+export function createSelfHostedProxyUrl(rawUrl, { publicOnly = false, allowedBases, allowInternalHttp = false } = {}) {
   const url = new URL(rawUrl, 'http://localhost');
   if (url.pathname !== SELF_HOST_PREFIX && !url.pathname.startsWith(`${SELF_HOST_PREFIX}/`)) return null;
   const rest = url.pathname.slice(SELF_HOST_PREFIX.length + 1);
@@ -40,7 +40,8 @@ export function createSelfHostedProxyUrl(rawUrl, { publicOnly = false, allowedBa
   if (publicOnly && isPrivateHostname(base.hostname)) throw new Error('Private or local self-hosted hosts are not allowed by the public proxy');
   if (allowedBases !== undefined) {
     const permitted = allowedBases.split(',').map(value => value.trim().replace(/\/+$/, '')).filter(Boolean);
-    if (base.protocol !== 'https:' || !permitted.includes(base.href.replace(/\/+$/, ''))) {
+    const internalHttp = allowInternalHttp && !publicOnly && isPrivateHostname(base.hostname);
+    if (base.search || base.hash || (!internalHttp && base.protocol !== 'https:') || !permitted.includes(base.href.replace(/\/+$/, ''))) {
       throw new Error('Self-hosted server is not enabled by the administrator');
     }
   }

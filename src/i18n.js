@@ -17,6 +17,7 @@ const translations = {
   'nav.tools': { zh: '整理与检查', en: 'Manage vault' },
   'login.key.help': { zh: '在哪里获取 API 密钥？', en: 'Where do I find my API key?' },
   'login.server.address': { zh: '服务器地址', en: 'Server address' },
+  'merge.keep.passkey': { zh: '请保留含通行密钥的条目。', en: 'Keep the item containing the passkey.' },
   'merge.overlap': { zh: '条目已包含在另一合并组中，本组保留原条目。', en: 'Items overlap another merge group; originals retained.' },
   'merge.decrypt.failed': { zh: '条目数据未完整解密，已保留原条目。', en: 'Item data is not fully decrypted; originals retained.' },
   'merge.unsupported.metadata': { zh: '组织条目或含附件的条目暂不支持自动合并，已保留原条目。', en: 'Organization items and attachments cannot be auto-merged; originals retained.' },
@@ -99,7 +100,7 @@ const translations = {
   'batch.delete': { zh: '删除', en: 'Delete' },
   'batch.cancel': { zh: '取消', en: 'Cancel' },
   'batch.delete.title': { zh: '批量删除', en: 'Batch Delete' },
-  'batch.delete.msg': { zh: '个条目吗？\n条目将移入回收站，30天内可恢复。', en: ' items?\nItems will be moved to trash and recoverable for 30 days.' },
+  'batch.delete.msg': { zh: '将选中的 {0} 个条目移入回收站？保留期限由服务器决定。', en: 'Move {0} selected items to trash? Retention depends on the server.' },
 
   // === Overview ===
   'overview.title': { zh: '总条目', en: 'Total' },
@@ -137,11 +138,11 @@ const translations = {
   'dup.exact.hint': { zh: '同 URL + 同用户名 + 同密码', en: 'Same URL + username + password' },
   'dup.candelete': { zh: '可直接删除', en: 'Can Delete' },
   'dup.needmerge': { zh: '需合并', en: 'Needs Merge' },
-  'dup.samesite.hint': { zh: '勾选要合并的条目，未勾选的保持不变', en: 'Check items to merge, unchecked items remain unchanged' },
+  'dup.samesite.hint': { zh: '勾选至少两项后，选择要保留的条目', en: 'Select at least two items, then choose which to keep' },
   'dup.samesite.badge': { zh: '同站', en: 'Same Site' },
   'dup.accounts': { zh: '个账号', en: 'accounts' },
   'dup.entries': { zh: '条', en: 'entries' },
-  'dup.merge.btn': { zh: '一键合并', en: 'Merge All' },
+  'dup.merge.btn': { zh: '合并所选', en: 'Merge selected' },
   'dup.select.all': { zh: '全选', en: 'Select All' },
   'dup.deselect.all': { zh: '取消全选', en: 'Deselect All' },
   'dup.merge.single': { zh: '合并', en: 'Merge' },
@@ -159,7 +160,7 @@ const translations = {
   // === Trash ===
   'trash.empty': { zh: '回收站为空', en: 'Trash is empty' },
   'trash.title': { zh: '回收站', en: 'Trash' },
-  'trash.hint': { zh: '条目将在 30 天后自动永久删除', en: 'Items will be permanently deleted after 30 days' },
+  'trash.hint': { zh: '保留期限由服务器决定', en: 'Retention depends on the server' },
   'trash.restore': { zh: '恢复到文件夹', en: 'Restore' },
   'trash.permdelete': { zh: '永久删除', en: 'Delete Permanently' },
   'trash.cancel': { zh: '取消', en: 'Cancel' },
@@ -177,7 +178,7 @@ const translations = {
   'health.notitle': { zh: '无标题', en: 'Untitled' },
   'health.passkey': { zh: '有通行密钥', en: 'Has Passkey' },
   'health.score.label': { zh: '评分', en: 'Score' },
-  'health.more': { zh: '...还有更多', en: '...and more' },
+  'health.more': { zh: '查看全部', en: 'View all' },
   'health.empty.pw': { zh: '空密码（无 Passkey）', en: 'Empty Passwords (no Passkey)' },
   'health.decrypt.fail': { zh: '解密失败', en: 'Decrypt Failed' },
 
@@ -204,7 +205,7 @@ const translations = {
   'detail.save': { zh: '保存修改', en: 'Save Changes' },
   'detail.delete': { zh: '删除此条目', en: 'Delete Item' },
   'detail.delete.trash': { zh: '删除条目', en: 'Delete Item' },
-  'detail.delete.confirm': { zh: '确定要删除此条目吗？\n条目将移入回收站，30天内可恢复。', en: 'Delete this item?\nIt will be moved to trash and recoverable for 30 days.' },
+  'detail.delete.confirm': { zh: '确定要删除此条目吗？\n条目将移入回收站，保留期限由服务器决定。', en: 'Delete this item?\nIt will be moved to trash. Retention depends on the server.' },
   'detail.save.ok': { zh: '修改已保存', en: 'Changes saved' },
   'detail.save.fail': { zh: '保存失败', en: 'Save failed' },
   'detail.delete.ok': { zh: '条目已删除', en: 'Item deleted' },
@@ -401,6 +402,13 @@ const translations = {
   'merge.confirm.msg': { zh: '组重复条目？此操作将保留每组最新条目并删除其余条目。', en: ' duplicate groups? This will keep the newest item in each group and delete the rest.' },
 
   // === Migration/i18n coverage additions ===
+  'batch.changed': { zh: '选择的条目已变化或不可写。请同步并重新确认。', en: 'The selection changed or is read-only. Sync and review again.' },
+  'backup.review': { zh: '查看加密备份', en: 'View encrypted backup' },
+  'tools.open': { zh: '工具', en: 'Tools' },
+  'tools.diagnose': { zh: '检测连接', en: 'Test connection' },
+  'tools.profile': { zh: '记住邮箱和地址', en: 'Save email and server' },
+  'tools.forget': { zh: '移除', en: 'Remove' },
+  'tools.urls': { zh: '修改网址', en: 'Edit URLs' },
   'nav.favorites': { zh: '收藏夹', en: 'Favorites' },
   'nav.type.login': { zh: '登录', en: 'Logins' },
   'nav.type.card': { zh: '支付卡', en: 'Cards' },
@@ -505,7 +513,7 @@ const translations = {
 
   'deadurls.progress.domains': { zh: '个域名', en: 'domains' },
   'deadurls.check.title': { zh: 'URL 连通性检测', en: 'URL Connectivity Check' },
-  'deadurls.check.desc': { zh: '浏览器将连接登录条目的域名，检查站点能否访问。', en: 'Your browser will contact domains from login items to check whether they respond.' },
+  'deadurls.check.desc': { zh: '浏览器将直接访问站点根地址。跳过本地地址、需验证的条目及正则或禁用的规则。连接失败不代表网址已失效。', en: 'Contacts site origins directly. Skips local addresses, protected items, regex and disabled rules. A failed check is inconclusive.' },
   'deadurls.start': { zh: '开始检测', en: 'Start Check' },
   'deadurls.running': { zh: '正在检测 URL 连通性…', en: 'Checking URL connectivity...' },
   'deadurls.whitelist': { zh: '白名单域名已跳过，仅检测未知域名', en: 'Whitelisted domains are skipped; only unknown domains are checked' },
@@ -513,7 +521,7 @@ const translations = {
   'deadurls.search.empty': { zh: '未找到匹配的失效条目', en: 'No matching dead URL items' },
   'deadurls.title': { zh: 'URL 已失效', en: 'Dead URLs' },
   'deadurls.hint': { zh: '以下条目的 URL 无法访问（DNS 解析失败或连接超时）。建议确认后移入回收站或更新链接。', en: 'The URLs below could not be reached (DNS failure or connection timeout). Review them before trashing or updating links.' },
-  'deadurls.unreachable': { zh: '无法访问', en: 'Unreachable' },
+  'deadurls.unreachable': { zh: '未确认可达', en: 'Unverified' },
 
   'type.empty': { zh: '暂无{0}条目', en: 'No {0} items yet' },
   'type.search.empty': { zh: '未找到匹配的{0}条目', en: 'No matching {0} items' },
@@ -544,7 +552,7 @@ const translations = {
   'merge.report.partial': { zh: '合并完成（部分失败）', en: 'Merge Complete (Partial Failures)' },
   'merge.report.all.ok': { zh: '合并全部成功', en: 'All Merges Complete' },
   'merge.report.success': { zh: '成功合并:', en: 'Successfully merged:' },
-  'merge.report.deleted': { zh: '，删除 {0} 条', en: ', deleted {0} items' },
+  'merge.report.deleted': { zh: '，移入回收站 {0} 条', en: ', moved {0} items to trash' },
   'merge.report.failed': { zh: '失败:', en: 'Failed:' },
   'merge.report.close': { zh: '确定', en: 'OK' },
 
@@ -554,7 +562,7 @@ const translations = {
   'merge.confirm.same.site': { zh: '同站智能合并 {0} 组（按用户名自动分组）', en: 'Same-site smart merge: {0} groups (auto-grouped by username)' },
   'merge.confirm.pure.delete': { zh: '其中 {0} 组 100% 相同 → 直接删除', en: '{0} groups are 100% identical -> delete directly' },
   'merge.confirm.needs.merge': { zh: '其中 {0} 组有差异 → 合并后删除', en: '{0} groups differ -> merge, then delete' },
-  'merge.confirm.delete.count': { zh: '共删除 {0} 个重复条目（移入回收站，30天内可恢复）', en: 'Delete {0} duplicate items total (moved to trash, recoverable for 30 days)' },
+  'merge.confirm.delete.count': { zh: '共删除 {0} 个重复条目（移入回收站）', en: 'Delete {0} duplicate items total (moved to trash)' },
   'merge.passkey.label': { zh: '通行密钥合并', en: 'Passkey merge' },
   'merge.create.label': { zh: '新建合并条目', en: 'Create merged item' },
   'merge.create.no.id': { zh: '创建成功但未返回ID', en: 'Created successfully but no ID was returned' },
@@ -581,7 +589,9 @@ const translations = {
   'decrypt.name.empty': { zh: '云端数据中 Name 字段为空 — 数据可能本身已损坏', en: 'Name is empty in cloud data; the item may already be corrupted' },
   'decrypt.name.exists': { zh: 'Name 字段存在 ({0}...)', en: 'Name field exists ({0}...)' },
   'decrypt.cipher.key.ok': { zh: '已解密 per-cipher 密钥', en: 'Per-cipher key decrypted' },
-  'decrypt.cipher.key.fail': { zh: 'per-cipher 密钥解密失败: {0}，回退到主密钥', en: 'Per-cipher key decrypt failed: {0}; falling back to master key' },
+  'decrypt.cipher.key.fail': { zh: '无法解密条目密钥，已禁止编辑。', en: 'Cannot decrypt item key. Editing disabled.' },
+  'decrypt.ok': { zh: '解密成功', en: 'Decrypted' },
+  'item.readonly': { zh: '不支持此条目类型或组织密钥', en: 'Unsupported item type or organization key' },
   'refetch.demo.disabled': { zh: '演示模式下不支持重新获取', en: 'Refetch is not available in demo mode' },
   'refetch.loading': { zh: '获取中...', en: 'Fetching...' },
   'refetch.done.with.fail': { zh: '重新获取完成，仍有 {0} 个字段解密失败', en: 'Refetch complete, but {0} fields still failed to decrypt' },
@@ -594,7 +604,7 @@ const translations = {
   'server.save.fail.rollback': { zh: '服务端保存失败: {0}，正在回滚…', en: 'Server save failed: {0}. Rolling back...' },
   'delete.moved.trash': { zh: '已删除，已移入回收站', en: 'Deleted and moved to trash' },
   'delete.confirm.title': { zh: '删除条目', en: 'Delete Item' },
-  'delete.confirm.msg': { zh: '确认删除「{0}」？\n条目将移入回收站，30天内可恢复。', en: 'Delete "{0}"?\nIt will be moved to trash and recoverable for 30 days.' },
+  'delete.confirm.msg': { zh: '确认删除「{0}」？\n条目将移入回收站，保留期限由服务器决定。', en: 'Delete "{0}"?\nIt will be moved to trash. Retention depends on the server.' },
   'dup.select.delete.first': { zh: '请先勾选要删除的条目', en: 'Select items to delete first' },
   'dup.select.move.first': { zh: '请先勾选要移动的条目', en: 'Select items to move first' },
 
@@ -620,7 +630,7 @@ export function t(key, ...args) {
   let text = entry[currentLocale] || entry['zh'] || key;
   // Simple template replacement: {0}, {1}, etc.
   args.forEach((arg, i) => {
-    text = text.replace(`{${i}}`, arg);
+    text = text.replace(`{${i}}`, () => arg);
   });
   return text;
 }
@@ -632,7 +642,7 @@ export function getLocale() {
 export function setLocale(lang) {
   if (lang !== 'zh' && lang !== 'en') return;
   currentLocale = lang;
-  localStorage.setItem('bw-locale', lang);
+  try { localStorage.setItem('bw-locale', lang); } catch { /* Optional preference */ }
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   document.title = t('meta.title.zh');
   applyLocale();
@@ -640,7 +650,8 @@ export function setLocale(lang) {
 }
 
 export function initLocale() {
-  const saved = localStorage.getItem('bw-locale');
+  let saved;
+  try { saved = localStorage.getItem('bw-locale'); } catch { /* Optional preference */ }
   if (saved && (saved === 'zh' || saved === 'en')) {
     currentLocale = saved;
   } else {

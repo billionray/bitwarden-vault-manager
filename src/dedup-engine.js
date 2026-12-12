@@ -20,8 +20,7 @@ export function analyzeCiphers(ciphers) {
   const allDupeGroups = [...exactDupes, ...sameSiteDupes];
   const orphans = findOrphans(logins, allDupeGroups);
 
-  const totalDuplicateItems = exactDupes.reduce((sum, g) => sum + g.items.length - 1, 0)
-    + sameSiteDupes.reduce((sum, g) => sum + g.items.length - 1, 0);
+  const totalDuplicateItems = new Set(allDupeGroups.flatMap(g => g.items.map(i => i.id))).size;
 
   return {
     duplicateGroups: allDupeGroups,
@@ -69,9 +68,9 @@ function findDiffFields(a, b) {
   if ((da.notes || '') !== (db.notes || '')) diffs.push(t('detail.notes'));
 
   // URIs
-  const urisA = new Set((da.uris || []).filter(Boolean));
-  const urisB = new Set((db.uris || []).filter(Boolean));
-  if (!setsEqual(urisA, urisB)) diffs.push('URI');
+  if (JSON.stringify(da.uris || []) !== JSON.stringify(db.uris || [])) diffs.push('URI');
+  const autofill = item => item.raw?._original?.login?.autofillOnPageLoad ?? item.raw?._original?.Login?.AutofillOnPageLoad ?? null;
+  if (autofill(a) !== autofill(b)) diffs.push('Autofill');
 
   // Custom fields
   if (serializeFields(da.fields) !== serializeFields(db.fields)) diffs.push(t('detail.section.fields'));
@@ -126,7 +125,8 @@ function findExactDuplicates(logins) {
     const uri = getPrimaryUri(login);
     const username = login.decrypted?.username || '';
     const password = login.decrypted?.password || '';
-    const key = JSON.stringify([normalizeUri(uri), username, password]);
+    if (!uri.trim()) continue;
+    const key = JSON.stringify([uri.trim(), username, password]);
 
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(login);
@@ -142,7 +142,7 @@ function findExactDuplicates(logins) {
         label: `${t('dup.exact')}: ${sorted[0].decrypted?.name || getPrimaryUri(sorted[0])}`,
         matchKey: getPrimaryUri(sorted[0]),
         items: sorted,
-        autoMergeable: true,
+        autoMergeable: pureDelete && sorted.every(i => i.decrypted.password && !i.decrypted.reprompt && !i.raw?.OrganizationId && !i.raw?._original?.attachments?.length && !i.raw?._original?.Attachments?.length && !getPasskeyCredentials(i).length),
         pureDelete,
         needsMerge: !pureDelete,
         diffFields,
@@ -174,11 +174,6 @@ function findSameSiteDuplicates(logins, exactDupes) {
 
   return Array.from(groups.values())
     .filter(g => g.length > 1)
-    // Only include groups where not ALL items are exact duplicates of each other
-    .filter(g => {
-      const nonExactCount = g.filter(i => !exactIds.has(i.id)).length;
-      return nonExactCount > 0 || g.length > 1;
-    })
     // Skip groups that are entirely covered by exact duplicate groups
     .filter(g => !g.every(i => exactIds.has(i.id)))
     .map(items => {
@@ -248,16 +243,8 @@ function sortByQuality(items) {
 // MERGE OPERATIONS (Fusion Strategy)
 // ========================
 
-/**
- * Build merge operations from selected groups
- * Merge decrypted fields; the payload builder encrypts using the destination key.
- * Returns { toCreate: [...], toDelete: [...], errors: [...] }
- *
- * toCreate has two formats:
- *   1. Normal (isPasskeyMerge=false): decrypted plaintext fields
- *   2. Passkey (isPasskeyMerge=true): plaintext fields + retained key/passkey data
- *      Execution layer converts to Create-Then-Delete (same as single-item edit save)
- */
+// Legacy callers refer to the merged drafts as toCreate. Execution updates
+// the retained ID in place and removes only the other group members.
 export function buildMergeOperations(selectedGroups) {
   const toCreate = [], toDelete = [], errors = [], pureDeleteGroups = [];
   const handled = new Set();
@@ -279,7 +266,8 @@ export function buildMergeOperations(selectedGroups) {
     const passkeyItems = items.filter(i => getPasskeyCredentials(i).length > 0);
     // Never discard another item's passkeys. Encrypted IDs cannot be compared across keys.
     if (passkeyItems.length > 1) { fail(t('merge.multiple.passkeys')); continue; }
-    const keepItem = passkeyItems[0] || group.keepItem || items[0];
+    const keepItem = group.keepItem || (group.selectedKeepIndex == null ? passkeyItems[0] || items[0] : items[group.selectedKeepIndex]);
+    if (passkeyItems.length && keepItem !== passkeyItems[0]) { fail(t('merge.keep.passkey')); continue; }
     if (!items.includes(keepItem)) { fail(t('merge.decrypt.failed')); continue; }
     if (items.some(i => {
       const raw = original(i);
@@ -290,7 +278,8 @@ export function buildMergeOperations(selectedGroups) {
       pureDeleteGroups.push(items.filter(i => i.id !== keepItem.id).map(i => i.id));
       for (const item of items) if (item.id !== keepItem.id) toDelete.push(item.id);
     } else {
-      const { chosen, discarded } = chooseBestTitle([...new Set(items.map(i => i.decrypted.name || '').filter(Boolean))]);
+      const chosen = keepItem.decrypted.name || items.find(i => i.decrypted.name)?.decrypted.name;
+      const discarded = [...new Set(items.map(i => i.decrypted.name).filter(name => name && name !== chosen))];
       const notes = [...new Set(items.map(i => i.decrypted.notes || '').filter(Boolean))];
       if (discarded.length) notes.push('合并前的其他标题: ' + discarded.join(', '));
       const fields = [], uris = [], passwordHistory = [];
@@ -328,55 +317,12 @@ export function buildMergeOperations(selectedGroups) {
         cipherKey: raw.Key || raw.key || keepItem.raw?.Key || null,
         fido2Credentials: login.Fido2Credentials || login.fido2Credentials || [],
       });
-      toDelete.push(...items.map(i => i.id));
+      toDelete.push(...items.filter(i => i !== keepItem).map(i => i.id));
     }
     items.forEach(i => handled.add(i.id));
   }
-  return { toCreate, toDelete, errors, pureDeleteGroups };
+  return { toUpdate: toCreate, toCreate, toDelete, errors, pureDeleteGroups };
 }
-
-/**
- * Choose the best title from a list of unique titles
- * Rules:
- *   1. Same titles → no change needed (handled by caller)
- *   2. Chinese title + English title → keep Chinese, discard English
- *   3. Two English titles → keep shorter one, discard longer
- * @returns {{ chosen: string, discarded: string[] }}
- */
-function chooseBestTitle(titles) {
-  if (titles.length === 0) return { chosen: t('item.untitled'), discarded: [] };
-  if (titles.length === 1) return { chosen: titles[0], discarded: [] };
-
-  // Classify each title
-  const classified = titles.map(t => ({
-    title: t,
-    hasChinese: /[\u4e00-\u9fff\u3400-\u4dbf]/.test(t),
-  }));
-
-  const chinese = classified.filter(c => c.hasChinese);
-  const nonChinese = classified.filter(c => !c.hasChinese);
-
-  let chosen;
-  let discarded;
-
-  if (chinese.length > 0) {
-    // Prefer Chinese title; if multiple, pick the shortest
-    chinese.sort((a, b) => a.title.length - b.title.length);
-    chosen = chinese[0].title;
-    discarded = titles.filter(t => t !== chosen);
-  } else {
-    // All non-Chinese: pick the shortest
-    nonChinese.sort((a, b) => a.title.length - b.title.length);
-    chosen = nonChinese[0].title;
-    discarded = titles.filter(t => t !== chosen);
-  }
-
-  return { chosen, discarded };
-}
-
-// ========================
-// HELPERS
-// ========================
 
 function getPrimaryUri(cipher) {
   if (cipher.decrypted?.uris && cipher.decrypted.uris.length > 0) {
@@ -385,66 +331,11 @@ function getPrimaryUri(cipher) {
   return '';
 }
 
-/**
- * Known multi-part TLDs (eTLD list subset).
- * For hostnames ending in these, the registered domain is the part before + the TLD.
- * e.g., "shop.example.co.uk" → "example.co.uk"
- */
-const MULTI_PART_TLDS = new Set([
-  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk',
-  'com.au', 'net.au', 'org.au', 'edu.au',
-  'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
-  'co.kr', 'or.kr', 'ne.kr',
-  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
-  'com.tw', 'org.tw', 'net.tw', 'edu.tw',
-  'com.hk', 'org.hk', 'net.hk', 'edu.hk', 'gov.hk',
-  'co.nz', 'net.nz', 'org.nz',
-  'com.br', 'org.br', 'net.br',
-  'com.mx', 'org.mx', 'net.mx',
-  'co.in', 'net.in', 'org.in',
-  'com.sg', 'org.sg', 'net.sg', 'edu.sg', 'gov.sg',
-  'co.za', 'org.za', 'net.za',
-  'co.il', 'org.il', 'net.il',
-  'com.tr', 'org.tr', 'net.tr',
-  'co.th', 'or.th', 'ac.th',
-  'com.vn', 'net.vn', 'org.vn',
-  'com.ar', 'org.ar', 'net.ar',
-]);
-
-/**
- * Extract registered domain (eTLD+1) from a hostname.
- * "pan.baidu.com" → "baidu.com"
- * "shop.example.co.uk" → "example.co.uk"
- * "baidu.com" → "baidu.com"  (already a base domain)
- */
-function getRegisteredDomain(hostname) {
-  const parts = hostname.split('.');
-  if (parts.length <= 2) return hostname; // already base domain or single-label
-
-  // Check if the last two parts form a known multi-part TLD
-  const lastTwo = parts.slice(-2).join('.');
-  if (MULTI_PART_TLDS.has(lastTwo)) {
-    // Need 3 parts: "example.co.uk"
-    return parts.slice(-3).join('.');
-  }
-
-  // Standard TLD: take last 2 parts ("baidu.com")
-  return parts.slice(-2).join('.');
-}
-
 function normalizeUri(uri) {
-  if (!uri) return '';
   try {
-    // Handle mobile app URIs: androidapp://com.example.app, iosapp://com.example.app
-    const appMatch = uri.match(/^(androidapp|iosapp):\/\/(.+)/i);
-    if (appMatch) {
-      return appMatch[2].toLowerCase().split('/')[0].trim();
-    }
-    const u = new URL(uri.startsWith('http') ? uri : `https://${uri}`);
-    return getRegisteredDomain(u.hostname.toLowerCase());
-  } catch {
-    return uri.toLowerCase().trim();
-  }
+    const url = new URL(uri);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.origin : '';
+  } catch { return ''; }
 }
 
 function serializeFields(fields) {
