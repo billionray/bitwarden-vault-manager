@@ -18,5 +18,19 @@ jobs:
       - run: docker build -t vault-manager:test .
       - name: Smoke test container
         run: |
-          docker run -d --read-only -p 127.0.0.1:8080:8080 vault-manager:test
-          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/ | grep 'Vault Manager'
+          docker run -d --name vault-test --read-only --cap-drop=ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:8080:8080 vault-manager:test
+          trap 'docker logs vault-test' EXIT
+          # Docker can accept and reset a connection before Node starts listening.
+          export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+          base=http://127.0.0.1:8080
+          index="$RUNNER_TEMP/vault-index.html"
+          curl -fsS --retry 12 --retry-delay 1 --retry-all-errors --max-time 5 "$base/" -o "$index"
+          grep -q 'Vault Manager' "$index"
+          for ext in js css; do
+            asset=$(grep -Eo "/assets/[A-Za-z0-9_.-]+\\.$ext" "$index" | head -1)
+            test -n "$asset"
+            curl -fsS --max-time 5 "$base$asset" -o "$RUNNER_TEMP/vault.$ext"
+            test -s "$RUNNER_TEMP/vault.$ext"
+          done
+          test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/server.js")" = 404
